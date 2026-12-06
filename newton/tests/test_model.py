@@ -1210,6 +1210,25 @@ class TestModelMesh(unittest.TestCase):
                     rebuilt.tri_edge_indices[owned], np.argsort(order)[derived.tri_edge_indices[owned]]
                 )
 
+    def test_mesh_adjacency_large_pre_numbered_duplicates(self):
+        """Preserve first-edge ownership, coincident faces, and unregistered slots at scale."""
+        base_tris = np.array([[0, 1, 2], [0, 1, 2], [4, 5, 6]], dtype=np.int32)
+        base_edges = np.array([[2, 2, 0, 1], [2, -1, 1, 0], [0, 0, 1, 2], [1, 1, 2, 0], [-1, -1, 4, 5]], dtype=np.int32)
+        base_edge_tris = np.array([[0, 1], [-1, -1], [0, 1], [0, 1], [-1, -1]], dtype=np.int32)
+        base_tri_edges = np.array([[0, 2, 3], [0, 2, 3], [-1, -1, -1]], dtype=np.int32)
+        copies = np.arange(384, dtype=np.int32)[:, None, None]
+        vertex_offsets = copies * 7
+        tris = (base_tris + vertex_offsets).reshape(-1, 3)
+        edges = np.where(base_edges >= 0, base_edges + vertex_offsets, -1).reshape(-1, 4)
+        expected_edge_tris = np.where(base_edge_tris >= 0, base_edge_tris + copies * len(base_tris), -1)
+        expected_tri_edges = np.where(base_tri_edges >= 0, base_tri_edges + copies * len(base_edges), -1)
+        # Two sides lie outside the band. Edge (1, 0) has a different opposite vertex.
+        tris = np.vstack((tris, np.array([[0, 2**31 - 1, 1]], dtype=np.int32)))
+        adjacency = newton.utils.MeshAdjacency(tris, edge_indices=edges)
+        np.testing.assert_array_equal(adjacency.edge_tri_indices, expected_edge_tris.reshape(-1, 2))
+        np.testing.assert_array_equal(adjacency.tri_edge_indices[:-1], expected_tri_edges.reshape(-1, 3))
+        np.testing.assert_array_equal(adjacency.tri_edge_indices[-1], [-1, -1, -1])
+
     def test_mesh_adjacency_to_without_vertex_adjacency_warns(self):
         # to() before init_vertex_adjacency: uploads the topology maps, leaves v_adj_* None + warns.
         adj = newton.utils.MeshAdjacency([[0, 1, 2], [0, 2, 3]])
