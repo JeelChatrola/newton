@@ -215,6 +215,30 @@ class TestBroadPhase(unittest.TestCase):
                 )
                 np.testing.assert_array_equal(pairs.numpy(), expected)
 
+    def test_replicated_pairs_and_shared_segment(self):
+        """Emit local and shared pairs exactly once for interleaved uniform worlds."""
+        worlds = np.array([-1, 8, 2, 8, -1, 2, 5], dtype=np.int32)
+        flags = np.full(len(worlds), int(ShapeFlags.COLLIDE_SHAPES), dtype=np.int32)
+        flags[-1] = 0
+        expected = [
+            (i, j)
+            for j in range(len(worlds) - 1)
+            for i in range(j)
+            if worlds[i] == -1 or worlds[j] == -1 or worlds[i] == worlds[j]
+        ]
+        for device in get_test_devices():
+            with self.subTest(device=device), wp.ScopedDevice(device):
+                phase = BroadPhaseAllPairs(worlds, flags, device=device)
+                np.testing.assert_array_equal(phase.world_index_map.numpy(), [2, 5, 0, 4, 1, 3, 0, 4, 0, 4])
+                bounds = wp.zeros(len(worlds), dtype=wp.vec3)
+                pairs = wp.empty(len(expected), dtype=wp.vec2i)
+                count = wp.zeros(1, dtype=int)
+                phase.launch(
+                    bounds, bounds, None, wp.ones(len(worlds), dtype=int), wp.array(worlds), len(worlds), pairs, count
+                )
+                self.assertEqual(count.numpy()[0], len(expected))
+                self.assertEqual(sorted(map(tuple, pairs.numpy())), sorted(expected))
+
     def test_explicit_large_pair_warning_thresholds(self):
         """Warn only when total and busiest-world pair thresholds are met."""
         cases = (

@@ -617,12 +617,7 @@ class BroadPhaseSAP:
         self._single_segment_identity_map = self.num_regular_worlds == 0 and np.array_equal(
             index_map_np, np.arange(len(index_map_np), dtype=np.int32)
         )
-        self.max_shapes_per_world = 0
-        start_idx = 0
-        for end_idx in slice_ends_np:
-            num_shapes = end_idx - start_idx
-            self.max_shapes_per_world = max(self.max_shapes_per_world, num_shapes)
-            start_idx = end_idx
+        self.max_shapes_per_world = int(np.diff(slice_ends_np, prepend=0).max(initial=0))
 
         # The collision pipeline uses auto mode. Restrict it to five fixed
         # tile sizes so arbitrary model sizes cannot create arbitrary kernel
@@ -679,9 +674,7 @@ class BroadPhaseSAP:
 
         # Segment indices for the multi-world segmented sort
         # [0, max_shapes_per_world, 2*max_shapes_per_world, ..., world_count*max_shapes_per_world]
-        segment_indices_np = np.array(
-            [i * self.max_shapes_per_world for i in range(self.world_count + 1)], dtype=np.int32
-        )
+        segment_indices_np = np.arange(self.world_count + 1, dtype=np.int32) * self.max_shapes_per_world
         self.segment_indices = wp.array(segment_indices_np, dtype=wp.int32, device=device)
 
     def launch(

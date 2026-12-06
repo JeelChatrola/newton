@@ -350,56 +350,36 @@ def precompute_world_map(shape_world: np.ndarray | list[int], shape_flags: np.nd
             f"Only world ID -1 (global/shared) and non-negative IDs (0, 1, 2, ...) are supported."
         )
 
-    # Count world -1 (global entities) in filtered set -> num_shared
-    # Only world -1 is treated as shared; kernels special-case -1 for deduplication
-    negative_mask = filtered_world_ids == -1
-    num_shared = np.sum(negative_mask)
+    shared = valid_indices[filtered_world_ids == -1]
+    local_mask = filtered_world_ids >= 0
+    local_worlds = filtered_world_ids[local_mask]
+    local = valid_indices[local_mask]
+    if not len(local):
+        return shared.astype(np.int32), np.array([len(shared)], dtype=np.int32)
 
-    # Get indices of world -1 (shared) entries in the valid set
-    shared_local_indices = np.where(negative_mask)[0]
-    # Map back to original shape indices
-    shared_indices = valid_indices[shared_local_indices]
+    # A stable sort preserves shape order inside each world, including when
+    # callers supply interleaved or sparse world IDs.
+    if np.any(local_worlds[1:] < local_worlds[:-1]):
+        order = np.argsort(local_worlds, kind="stable")
+        local_worlds = local_worlds[order]
+        local = local[order]
+    starts = np.r_[0, np.flatnonzero(local_worlds[1:] != local_worlds[:-1]) + 1]
+    counts = np.diff(starts, append=len(local))
+    slice_ends = np.cumsum(np.r_[counts, 0] + len(shared))
+    if slice_ends[-1] > np.iinfo(np.int32).max:
+        raise OverflowError("Broad-phase world map exceeds int32 capacity")
 
-    # Count how many distinct positive (or zero) world IDs are in filtered set -> world_count
-    # Get unique positive/zero world IDs
-    positive_mask = filtered_world_ids >= 0
-    positive_world_ids = filtered_world_ids[positive_mask]
-    unique_worlds = np.unique(positive_world_ids)
-    world_count = len(unique_worlds)
-
-    # Calculate total size of result
-    # Each world gets its own indices + all shared indices
-    # Plus one additional segment at the end with only shared indices
-    num_positive = np.sum(positive_mask)
-    total_size = num_positive + (num_shared * world_count) + num_shared
-
-    # Allocate output arrays (world_count + 1 to include dedicated -1 segment)
-    index_map = np.empty(total_size, dtype=np.int32)
-    slice_ends = np.empty(world_count + 1, dtype=np.int32)
-
-    # Build the index map
-    current_pos = 0
-    for world_idx, world_id in enumerate(unique_worlds):
-        # Get indices for this world in the filtered set
-        world_local_indices = np.where(filtered_world_ids == world_id)[0]
-        # Map back to original shape indices
-        world_indices = valid_indices[world_local_indices]
-        world_shape_count = len(world_indices)
-
-        # Copy world-specific indices (using original shape indices)
-        index_map[current_pos : current_pos + world_shape_count] = world_indices
-        current_pos += world_shape_count
-
-        # Append shared (negative) indices (using original shape indices)
-        index_map[current_pos : current_pos + num_shared] = shared_indices
-        current_pos += num_shared
-
-        # Store the end position of this slice
-        slice_ends[world_idx] = current_pos
-
-    # Add dedicated segment at the end with only world -1 objects
-    index_map[current_pos : current_pos + num_shared] = shared_indices
-    current_pos += num_shared
-    slice_ends[world_count] = current_pos
-
-    return index_map, slice_ends
+    # Each local slice contains its world-specific shapes followed by all
+    # shared shapes. The last slice contains only the shared shapes.
+    index_map = np.empty(slice_ends[-1], dtype=np.int32)
+    if np.all(counts == counts[0]):
+        rows = index_map[: slice_ends[-2]].reshape(len(counts), -1)
+        rows[:, : counts[0]] = local.reshape(len(counts), -1)
+        rows[:, counts[0] :] = shared
+    else:
+        for start, count, end in zip(starts, counts, slice_ends[:-1], strict=True):
+            local_end = end - len(shared)
+            index_map[local_end - count : local_end] = local[start : start + count]
+            index_map[local_end:end] = shared
+    index_map[slice_ends[-2] :] = shared
+    return index_map, slice_ends.astype(np.int32)

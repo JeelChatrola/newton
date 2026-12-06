@@ -343,6 +343,13 @@ def get_vertex_adjacent_tet_id_order(adjacency: MeshAdjacencyData, vertex: wp.in
     return adjacency.v_adj_tets[offset + tet * 2], adjacency.v_adj_tets[offset + tet * 2 + 1]
 
 
+def _undirected_edge_keys(v0: np.ndarray, v1: np.ndarray) -> np.ndarray:
+    """Pack int32 vertex pairs into int64 keys in signed lexicographic order."""
+    lower = np.minimum(v0, v1).astype(np.int64)
+    upper = np.maximum(v0, v1).astype(np.int64)
+    return (lower << 32) | (upper + (1 << 31))
+
+
 class MeshAdjacency:
     """Connectivity tables of a soft (triangle) mesh, consumed by collision and the solvers.
 
@@ -414,7 +421,7 @@ class MeshAdjacency:
             tris = _numpy_int_rows(tri_indices, 3) if tri_indices is not None else np.empty((0, 3), dtype=np.int32)
             self.edge_tri_indices, self.tri_edge_indices = self._build_maps(self.edge_indices, tris)
         elif tri_indices is not None:
-            self.edge_indices, self.edge_tri_indices, self.tri_edge_indices = self._compute_edge_adjacency(tri_indices)
+            self.edge_indices, self.edge_tri_indices, self.tri_edge_indices = self._compute_edge_adjacency(self.indices)
         else:
             self.edge_indices = np.empty((0, 4), dtype=np.int32)
             self.edge_tri_indices = np.empty((0, 2), dtype=np.int32)
@@ -488,45 +495,41 @@ class MeshAdjacency:
 
         # Local edge slots are: (v0, v1 | opposite v2), (v1, v2 | opposite v0),
         # (v2, v0 | opposite v1).
-        entry_v0 = np.stack((tris[:, 0], tris[:, 1], tris[:, 2]), axis=1).reshape(-1)
-        entry_v1 = np.stack((tris[:, 1], tris[:, 2], tris[:, 0]), axis=1).reshape(-1)
-        entry_opposite = np.stack((tris[:, 2], tris[:, 0], tris[:, 1]), axis=1).reshape(-1)
-        entry_tri = np.repeat(np.arange(tri_count, dtype=np.int32), 3)
-        entry_slot = np.tile(np.arange(3, dtype=np.int32), tri_count)
+        entry_v0 = tris.reshape(-1)
+        entry_v1 = np.roll(tris, -1, axis=1).reshape(-1)
+        entry_opposite = np.roll(tris, 1, axis=1).reshape(-1)
+        keys = _undirected_edge_keys(entry_v0, entry_v1)
 
-        keys = np.stack((np.minimum(entry_v0, entry_v1), np.maximum(entry_v0, entry_v1)), axis=1)
-        _, first_entries, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        # Stable grouping preserves the incident faces' traversal order, including
+        # coincident faces and repeated slots of a degenerate triangle.
+        order = np.argsort(keys, kind="stable")
+        sorted_keys = keys[order]
+        starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
+        counts = np.diff(starts, append=len(order))
+        first = order[starts]
+        traversal = np.argsort(first)
+        edge_ids = np.empty(len(first), dtype=np.int32)
+        edge_ids[traversal] = np.arange(len(first), dtype=np.int32)
 
-        # np.unique returns keys sorted lexicographically. Remap to first-occurrence
-        # order so edge rows follow triangle traversal order.
-        first_order = np.argsort(first_entries, kind="stable")
-        edge_remap = np.empty(len(first_order), dtype=np.int32)
-        edge_remap[first_order] = np.arange(len(first_order), dtype=np.int32)
-        entry_edge = edge_remap[inverse]
+        tri_edge_indices = np.empty((tri_count, 3), dtype=np.int32)
+        tri_edge_indices.reshape(-1)[order] = np.repeat(edge_ids, counts)
 
-        edge_count = len(first_order)
-        edge_indices = np.full((edge_count, 4), -1, dtype=np.int32)
-        edge_tri_indices = np.full((edge_count, 2), -1, dtype=np.int32)
-        tri_edge_indices = np.full((tri_count, 3), -1, dtype=np.int32)
+        first = first[traversal]
+        edge_indices = np.full((len(first), 4), -1, dtype=np.int32)
+        edge_tri_indices = np.full((len(first), 2), -1, dtype=np.int32)
+        edge_indices[:, 0] = entry_opposite[first]
+        edge_indices[:, 2] = entry_v0[first]
+        edge_indices[:, 3] = entry_v1[first]
+        edge_tri_indices[:, 0] = tri_start + (first // 3).astype(np.int32)
 
-        fill_counts = np.zeros(edge_count, dtype=np.int32)
-        for entry_id, edge_ref in enumerate(entry_edge):
-            edge_id = int(edge_ref)
-            tri_edge_indices[entry_tri[entry_id], entry_slot[entry_id]] = edge_id
+        two_sided = counts > 1
+        second = order[starts[two_sided] + 1]
+        second_edges = edge_ids[two_sided]
+        edge_indices[second_edges, 1] = entry_opposite[second]
+        edge_tri_indices[second_edges, 1] = tri_start + (second // 3).astype(np.int32)
 
-            side = fill_counts[edge_id]
-            if side == 0:
-                edge_indices[edge_id, 0] = entry_opposite[entry_id]
-                edge_indices[edge_id, 2] = entry_v0[entry_id]
-                edge_indices[edge_id, 3] = entry_v1[entry_id]
-                edge_tri_indices[edge_id, 0] = tri_start + entry_tri[entry_id]
-            elif side == 1:
-                edge_indices[edge_id, 1] = entry_opposite[entry_id]
-                edge_tri_indices[edge_id, 1] = tri_start + entry_tri[entry_id]
-            else:
-                warnings.warn("Detected non-manifold edge", NewtonWarning, stacklevel=2)
-
-            fill_counts[edge_id] += 1
+        for _ in range(int(np.maximum(counts - 2, 0).sum())):
+            warnings.warn("Detected non-manifold edge", NewtonWarning, stacklevel=2)
 
         return edge_indices, edge_tri_indices, tri_edge_indices
 

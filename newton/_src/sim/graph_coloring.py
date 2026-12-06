@@ -9,6 +9,7 @@ import numpy as np
 import warp as wp
 
 from ..exceptions import NewtonWarning
+from ..utils.mesh import _undirected_edge_keys
 
 
 class ColoringAlgorithm(Enum):
@@ -48,9 +49,12 @@ def _canonicalize_edges_np(edges_np: np.ndarray) -> np.ndarray:
     """Sort edge endpoints and drop duplicate edges."""
     if edges_np.size == 0:
         return np.empty((0, 2), dtype=np.int32)
-    edges_sorted = np.sort(edges_np, axis=1)
-    edges_unique = np.unique(edges_sorted, axis=0)
-    return edges_unique.astype(np.int32)
+    first, second = np.asarray(edges_np, dtype=np.int32).T
+    keys = np.unique(_undirected_edge_keys(first, second))
+    edges = np.empty((len(keys), 2), dtype=np.int32)
+    edges[:, 0] = keys >> 32
+    edges[:, 1] = (keys & 0xFFFFFFFF) - (1 << 31)
+    return edges
 
 
 def construct_tetmesh_graph_edges(tet_indices: np.array, tet_active_mask):
@@ -236,7 +240,12 @@ def construct_particle_graph(
     )
     tet_graph_edges = construct_tetmesh_graph_edges(tet_graph_edges_np, tet_active_mask)
 
-    merged_edges = _canonicalize_edges_np(np.vstack([tri_graph_edges, tet_graph_edges]).astype(np.int32))
+    if not len(tet_graph_edges):
+        merged_edges = tri_graph_edges
+    elif not len(tri_graph_edges):
+        merged_edges = tet_graph_edges
+    else:
+        merged_edges = _canonicalize_edges_np(np.vstack([tri_graph_edges, tet_graph_edges]))
     graph_edge_indices = wp.array(merged_edges, dtype=int, device="cpu")
 
     return graph_edge_indices

@@ -115,6 +115,32 @@ class TestModelAttributeSpecs(unittest.TestCase):
             namespace.legacy = [2.0]
         np.testing.assert_array_equal(target.numpy(), [2.0])
 
+    def test_state_control_follow_live_attribute_metadata(self):
+        """Apply spec-only and legacy registrations, overrides, and deprecations at allocation time."""
+        model = ModelBuilder().finalize(device="cpu")
+        once = newton.Model.AttributeFrequency.ONCE
+        assignment = newton.Model.AttributeAssignment
+        model.reading = [4]
+        model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.STATE)
+        self.assertIs(model.state().reading, model.reading)
+
+        model.attribute_assignment["reading"] = assignment.CONTROL
+        model.legacy = [7]
+        model.attribute_frequency["legacy"] = once
+        model.attribute_assignment["legacy"] = assignment.CONTROL
+        self.assertFalse(hasattr(model.state(), "reading"))
+        control = model.control()
+        self.assertIs(control.reading, model.reading)
+        self.assertIs(control.legacy, model.legacy)
+        self.assertEqual(control._attribute_frequency["reading"], once)
+        self.assertEqual(control._attribute_frequency["legacy"], once)
+
+        model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.CONTROL, deprecated=True)
+        del model.attribute_assignment["legacy"]
+        control = model.control()
+        self.assertFalse(hasattr(control, "reading"))
+        self.assertFalse(hasattr(control, "legacy"))
+
     def test_attribute_frequencies_have_count_metadata(self):
         """Resolve every indexed frequency through its declared count attribute."""
         model = newton.ModelBuilder().finalize(device="cpu")

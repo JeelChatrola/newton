@@ -165,6 +165,8 @@ def _nxn_broadphase_kernel(
     world_slice_ends: wp.array[int],  # End indices of each world slice
     world_index_map: wp.array[int],  # Index map into source geometry
     num_regular_worlds: int,  # Number of regular world segments (excluding dedicated -1 segment)
+    pairs_per_world: int,
+    local_pairs: wp.array[wp.vec2i],
     filter_pairs: wp.array[wp.vec2i],  # Sorted excluded pairs (empty if none)
     num_filter_pairs: int,
     # Output arrays
@@ -175,7 +177,11 @@ def _nxn_broadphase_kernel(
     tid = wp.tid()
 
     # Find which world this thread belongs to and the local index within that world
-    world_id, local_id = _find_world_and_local_id(tid, world_cumsum_lower_tri)
+    if pairs_per_world > 0:
+        world_id = wp.min(tid // pairs_per_world, num_regular_worlds)
+        local_id = tid - world_id * pairs_per_world
+    else:
+        world_id, local_id = _find_world_and_local_id(tid, world_cumsum_lower_tri)
 
     # Get the slice boundaries for this world in the index map
     world_slice_start = 0
@@ -187,7 +193,12 @@ def _nxn_broadphase_kernel(
     num_shapes_in_world = world_slice_end - world_slice_start
 
     # Convert local_id to pair indices within the world
-    local_shape1, local_shape2 = _get_lower_triangular_indices(local_id, num_shapes_in_world)
+    if local_pairs and world_id < num_regular_worlds:
+        pair = local_pairs[local_id]
+        local_shape1 = pair[0]
+        local_shape2 = pair[1]
+    else:
+        local_shape1, local_shape2 = _get_lower_triangular_indices(local_id, num_shapes_in_world)
 
     # Map to actual geometry indices using the world_index_map
     shape1_tmp = world_index_map[world_slice_start + local_shape1]
@@ -304,20 +315,23 @@ class BroadPhaseAllPairs:
         # Calculate cumulative sum of lower triangular elements per world
         # For each world, compute n*(n-1)/2 where n is the number of geometries in that world
         world_count = len(slice_ends_np)
-        world_cumsum_lower_tri_np = np.zeros(world_count, dtype=np.int32)
+        sizes = np.diff(slice_ends_np.astype(np.int64), prepend=0)
+        pair_counts = sizes * (sizes - 1) // 2
+        world_cumsum_lower_tri_np = np.cumsum(pair_counts)
+        if world_count and world_cumsum_lower_tri_np[-1] > np.iinfo(np.int32).max:
+            raise OverflowError("All-pairs broad phase exceeds the int32 pair count limit")
+        # Replicated worlds have identical triangular ranges. The dedicated
+        # shared-only segment can have a different size.
+        self._pairs_per_world = 0
+        if num_regular_worlds and np.all(pair_counts[:num_regular_worlds] == pair_counts[0]):
+            self._pairs_per_world = int(pair_counts[0])
 
-        start_idx = 0
-        cumsum = 0
-        for world_idx in range(world_count):
-            # Use Python integers so the product cannot overflow before division.
-            end_idx = int(slice_ends_np[world_idx])
-            # Number of geometries in this world (including shared geometries)
-            num_geoms_in_world = end_idx - start_idx
-            # Number of lower triangular elements for this world
-            num_lower_tri = (num_geoms_in_world * (num_geoms_in_world - 1)) // 2
-            cumsum += num_lower_tri
-            world_cumsum_lower_tri_np[world_idx] = cumsum
-            start_idx = end_idx
+        self._local_pairs = None
+        # For small replicated topologies, a single table replaces triangular
+        # index inversion in every world. Bound its storage to 64 KiB.
+        if num_regular_worlds > 1 and 0 < self._pairs_per_world <= 8192:
+            pairs = np.column_stack(np.triu_indices(int(sizes[0]), k=1)).astype(np.int32)
+            self._local_pairs = wp.array(pairs, dtype=wp.vec2i, device=device)
 
         # Store as warp arrays
         self.world_index_map = wp.array(index_map_np, dtype=wp.int32, device=device)
@@ -436,6 +450,8 @@ class BroadPhaseAllPairs:
                 self.world_slice_ends,
                 self.world_index_map,
                 self.num_regular_worlds,
+                self._pairs_per_world,
+                self._local_pairs,
                 filter_pairs_arr,
                 n_filter,
             ],

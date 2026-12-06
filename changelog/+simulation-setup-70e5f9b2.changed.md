@@ -1,0 +1,1 @@
+Speed up rigid body and cloth construction, deformable mesh coloring and adjacency, state and control creation, collision detection, and initialization of replicated Steel worlds. Existing simulation calls use these improvements automatically.

@@ -39,6 +39,7 @@ from ..core.host_transform import (
     transform_inverse_rows,
     transform_multiply,
     transform_multiply_rows,
+    transform_point,
     warp_array_from_values,
 )
 from ..core.types import (
@@ -1689,7 +1690,7 @@ class ModelBuilder:
         ):
             target_q = _resolve_joint_target_alias(target_q, target_pos, "target_q", "target_pos")
             target_qd = _resolve_joint_target_alias(target_qd, target_vel, "target_qd", "target_vel")
-            self.axis = wp.normalize(axis_to_vec3(axis))
+            self.axis = axis.to_vec3() if isinstance(axis, Axis) else wp.normalize(axis_to_vec3(axis))
             """The 3D joint axis in the joint parent anchor frame."""
             self.limit_lower = limit_lower
             """The lower position limit of the joint axis. Defaults to -MAXVAL (unlimited)."""
@@ -10537,7 +10538,7 @@ class ModelBuilder:
 
         if shape_mass_props is not None:
             m, c, inertia = shape_mass_props
-            com_body = wp.transform_point(xform, c)
+            com_body = transform_point(xform, c)
             self._update_body_mass(body, m, inertia, com_body, xform.q)
 
         # Process custom attributes
@@ -13718,25 +13719,12 @@ class ModelBuilder:
                 triangle.
         """
 
-        def grid_index(x, y, dim_x):
-            return y * dim_x + x
-
-        indices, vertices = [], []
-        for y in range(0, dim_y + 1):
-            for x in range(0, dim_x + 1):
-                local_pos = wp.vec3(x * cell_x, y * cell_y, 0.0)
-                vertices.append(local_pos)
-                if x > 0 and y > 0:
-                    v0 = grid_index(x - 1, y - 1, dim_x + 1)
-                    v1 = grid_index(x, y - 1, dim_x + 1)
-                    v2 = grid_index(x, y, dim_x + 1)
-                    v3 = grid_index(x - 1, y, dim_x + 1)
-                    if reverse_winding:
-                        indices.extend([v0, v1, v2])
-                        indices.extend([v0, v2, v3])
-                    else:
-                        indices.extend([v0, v1, v3])
-                        indices.extend([v1, v2, v3])
+        vertices = [wp.vec3(x * cell_x, y * cell_y, 0.0) for y in range(dim_y + 1) for x in range(dim_x + 1)]
+        row_width = dim_x + 1
+        v0 = np.arange(dim_y)[:, None] * row_width + np.arange(dim_x)
+        v1, v2, v3 = v0 + 1, v0 + row_width + 1, v0 + row_width
+        corners = (v0, v1, v2, v0, v2, v3) if reverse_winding else (v0, v1, v3, v1, v2, v3)
+        indices = np.stack(corners, axis=-1).ravel().tolist()
 
         start_vertex = len(self.particle_q)
 
@@ -13916,12 +13904,11 @@ class ModelBuilder:
             opacity=opacity,
             custom_attributes=custom_attributes_triangles,
         )
-        for t in range(num_tris):
-            area = areas[t]
-
-            self.particle_mass[inds[t, 0]] += density * area / 3.0
-            self.particle_mass[inds[t, 1]] += density * area / 3.0
-            self.particle_mass[inds[t, 2]] += density * area / 3.0
+        for i, j, k, area in zip(*inds.T, areas, strict=True):
+            vertex_mass = density * area / 3.0
+            self.particle_mass[i] += vertex_mass
+            self.particle_mass[j] += vertex_mass
+            self.particle_mass[k] += vertex_mass
 
         end_tri = len(self.tri_indices)
 
@@ -13932,9 +13919,8 @@ class ModelBuilder:
             edge_kd=edge_kd,
             custom_attributes=custom_attributes_edges,
         )
-        edge_indices = np.asarray(self.edge_indices[edge_range.start : edge_range.stop], dtype=np.int32)
-
         if add_springs:
+            edge_indices = np.asarray(self.edge_indices[edge_range.start : edge_range.stop], dtype=np.int32)
             spring_indices = set()
             for i, j, k, l in edge_indices:
                 spring_indices.add((min(k, l), max(k, l)))
@@ -14502,15 +14488,21 @@ class ModelBuilder:
         if new_mass == 0.0:  # no mass
             return
 
-        new_com = (self.body_com[i] * self.body_mass[i] + p * m) / new_mass
+        # Centered, unrotated shapes already express both tensors about the
+        # same origin and axes. This is the common case for primitive bodies.
+        if not any(p) and not any(self.body_com[i]) and tuple(q) == (0.0, 0.0, 0.0, 1.0):
+            new_com = wp.vec3()
+            new_inertia = self.body_inertia[i] + inertia
+        else:
+            new_com = (self.body_com[i] * self.body_mass[i] + p * m) / new_mass
 
-        # shift inertia to new COM
-        com_offset = new_com - self.body_com[i]
-        shape_offset = new_com - p
+            # shift inertia to new COM
+            com_offset = new_com - self.body_com[i]
+            shape_offset = new_com - p
 
-        new_inertia = transform_inertia(
-            self.body_mass[i], self.body_inertia[i], com_offset, wp.quat_identity()
-        ) + transform_inertia(m, inertia, shape_offset, q)
+            new_inertia = transform_inertia(
+                self.body_mass[i], self.body_inertia[i], com_offset, wp.quat_identity()
+            ) + transform_inertia(m, inertia, shape_offset, q)
 
         self.body_mass[i] = new_mass
         self.body_inertia[i] = new_inertia

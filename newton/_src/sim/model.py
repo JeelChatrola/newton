@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import operator
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -2129,6 +2129,34 @@ class Model:
             if spec is not None and (include_deprecated or not spec.deprecated):
                 yield name, spec
 
+    def _iter_assigned_attribute_specs(
+        self, assignment: Model.AttributeAssignment, *, include_names: Collection[str] = ()
+    ) -> Iterator[tuple[str, Model.AttributeSpec]]:
+        """Resolve metadata only for attributes needed by the destination."""
+        # Only non-model destinations request this subset. Resolve legacy
+        # overrides and frequencies after filtering out the model-only entries.
+        specs = self.attribute_specs
+        overrides = self.attribute_assignment
+        if assignment != Model.AttributeAssignment.MODEL:
+            candidates = {name for name, spec in specs.items() if spec.assignment == assignment}
+            candidates.update(name for name, owner in overrides.items() if owner == assignment)
+            candidates.update(include_names)
+            if not candidates:
+                return
+        else:
+            candidates = specs.keys() | self.attribute_frequency.keys()
+
+        # Preserve registry order, including frequency-only legacy registrations.
+        names = [name for name in specs if name in candidates]
+        names.extend(name for name in self.attribute_frequency if name in candidates and name not in specs)
+        for name in names:
+            resolved = self._attribute_spec(name)
+            if resolved is None or resolved.deprecated:
+                continue
+            owner = Model.AttributeAssignment.MODEL if resolved.assignment is None else resolved.assignment
+            if owner == assignment or name in include_names:
+                yield name, resolved
+
     def _set_attribute_spec(self, name: str, spec: Model.AttributeSpec) -> None:
         """Register unified metadata and update the legacy compatibility maps."""
         self.attribute_specs[name] = spec
@@ -2891,8 +2919,9 @@ class Model:
         )
         c._attribute_frequency = {
             name: spec.frequency
-            for name, spec in self._iter_attribute_specs()
-            if spec.assignment == Model.AttributeAssignment.CONTROL or name in vars(c)
+            for name, spec in self._iter_assigned_attribute_specs(
+                Model.AttributeAssignment.CONTROL, include_names=vars(c)
+            )
         }
         return c
 
@@ -3198,11 +3227,7 @@ class Model:
             requires_grad: Whether cloned arrays should have requires_grad enabled
             clone_arrays: Whether to clone wp.arrays (True) or use references (False)
         """
-        for full_name, spec in self._iter_attribute_specs():
-            attribute_assignment = Model.AttributeAssignment.MODEL if spec.assignment is None else spec.assignment
-            if attribute_assignment != assignment:
-                continue
-
+        for full_name, _spec in self._iter_assigned_attribute_specs(assignment):
             # Parse namespace from full_name (format: "namespace:attr_name" or "attr_name")
             if ":" in full_name:
                 namespace, attr_name = full_name.split(":", 1)
