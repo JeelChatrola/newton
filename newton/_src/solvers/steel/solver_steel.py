@@ -1237,7 +1237,7 @@ def _mfgs_block_shared_bytes(
         total += torque_links_shared_bytes(max_constraints)
     if cache_single_body_normals:
         # Two six-float response vectors and a packed int4 descriptor per row.
-        total += 64 * free_body_constraint_max
+        total += 64 * free_body_constraint_max + 4 * ((free_body_constraint_max + 31) // 32)
     return total
 
 
@@ -16403,13 +16403,26 @@ def _get_pgs_solve_mf_gs_kernel(
                     if (lane >= 6 && lane < 12 && dof_b >= 0)
                         s_v[dof_b + lane - 6] += mf_MiJt_b.data[sib_mf6 + lane - 6] * sib_delta;
                 }"""
+        # Preserve the linked ring's starting row and left-to-right float32 sum. When
+        # normal metadata is cached, only look up the next link at a contiguous span boundary.
+        if cache_single_body_normals:
+            mf_patch_walk = f"""                int patch_row = normal_meta[mf_par].w >> {MF_META_ROW_TYPE_BITS};
+                while (patch_row >= 0 && patch_row != mf_par) {{
+                    const unsigned ends = patch_span_ends[patch_row >> 5] & (0xffffffffu << (patch_row & 31));
+                    int last = (patch_row & ~31) + (ends ? __ffs(ends) - 1 : 31);
+                    if (patch_row < mf_par && mf_par <= last) last = mf_par - 1;
+                    for (int r = patch_row; r <= last; ++r) lambda_n += s_lam_mf[r];
+                    patch_row = normal_meta[last].w >> {MF_META_ROW_TYPE_BITS};
+                }}"""
+        else:
+            mf_patch_walk = f"""                for (int patch_row = (mf_meta.data[off_meta + mf_par * 4 + 3] >> {MF_META_ROW_TYPE_BITS});
+                     patch_row >= 0 && patch_row != mf_par;
+                     patch_row = (mf_meta.data[off_meta + patch_row * 4 + 3] >> {MF_META_ROW_TYPE_BITS}))
+                    lambda_n += s_lam_mf[patch_row];"""
         mf_friction_radius = f"""            float radius = 0.0f;
             if (mf_rt == {int(PGS_CONSTRAINT_TYPE_FRICTION)}) {{
                 float lambda_n = s_lam_mf[mf_par];
-                for (int patch_row = (mf_meta.data[off_meta + mf_par * 4 + 3] >> {MF_META_ROW_TYPE_BITS});
-                     patch_row >= 0 && patch_row != mf_par;
-                     patch_row = (mf_meta.data[off_meta + patch_row * 4 + 3] >> {MF_META_ROW_TYPE_BITS}))
-                    lambda_n += s_lam_mf[patch_row];
+{mf_patch_walk}
                 radius = fmaxf(mf_row_mu.data[off_mf + i] * lambda_n, 0.0f);
                 // A zero disk with no carried impulse cannot change the velocity.
                 if (radius == 0.0f && s_lam_mf[i] == 0.0f && s_lam_mf[i + 1] == 0.0f) continue;
@@ -16528,11 +16541,21 @@ def _get_pgs_solve_mf_gs_kernel(
     if cache_single_body_normals:
         normal_declarations = f"""
     // Share read-only row descriptors across repeated sweeps. The capacity
-    // guards above bound this cache to 16 KiB per block.
+    // guards above bound the row data to 16 KiB, plus one mask per 32 rows.
     __shared__ float j_normal[{M_MF}][6], y_normal[{M_MF}][6];
     __shared__ int4 normal_meta[{M_MF}];
-    for (int r = lane; r < m_mf; r += 32)
-        normal_meta[r] = reinterpret_cast<const int4*>(mf_meta.data)[off_mf + r];
+    __shared__ unsigned patch_span_ends[{(M_MF + 31) // 32}];
+    for (int base = 0; base < m_mf; base += 32) {{
+        const int r = base + lane;
+        bool consecutive = false;
+        if (r < m_mf) {{
+            const int4 desc = reinterpret_cast<const int4*>(mf_meta.data)[off_mf + r];
+            normal_meta[r] = desc;
+            consecutive = (r + 1 < m_mf) && ((desc.w >> {MF_META_ROW_TYPE_BITS}) == r + 1);
+        }}
+        const unsigned ends = __ballot_sync(MASK, !consecutive);
+        if (lane == 0) patch_span_ends[base / 32] = ends;
+    }}
     __syncwarp();
     for (int x = lane; x < (mf_main_end > 12 ? mf_main_end * 6 : 0); x += 32) {{
         const bool endpoint_a = (normal_meta[x / 6].x >> 16) == 0;
@@ -16600,9 +16623,6 @@ def _get_pgs_solve_mf_gs_kernel(
                     continue;
                 }}
             }}"""
-        mf_friction_radius = mf_friction_radius.replace(
-            "mf_meta.data[off_meta + mf_par * 4 + 3]", "normal_meta[mf_par].w"
-        ).replace("mf_meta.data[off_meta + patch_row * 4 + 3]", "normal_meta[patch_row].w")
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const unsigned MASK = 0xFFFFFFFF;
