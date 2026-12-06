@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import unittest
+from unittest import mock
 
 import numpy as np
 import warp as wp
@@ -9,6 +10,7 @@ import warp as wp
 import newton
 from newton._src.core import quat_between_axes
 from newton._src.geometry.inertia import (
+    _inverse_inertia,
     _transform_inertia_host,
     compute_inertia_box,
     compute_inertia_capsule,
@@ -24,6 +26,30 @@ from newton.tests.unittest_utils import assert_np_equal
 
 
 class TestInertia(unittest.TestCase):
+    def test_host_inverse_inertia_diagonal_and_fallback(self):
+        """Match NumPy for host tensors and use the direct path for positive diagonals."""
+        info = np.finfo(np.float32)
+        cases = (
+            ("diagonal", wp.mat33(np.diag([2.0, 3.0, 7.0])), False),
+            ("extremes", wp.mat33(np.diag([info.tiny, info.max, 0.25])), False),
+            ("signed_zero", wp.mat33(1.0, -0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0), True),
+            ("overflow", wp.mat33(np.diag([info.smallest_subnormal, 2.0, 3.0])), True),
+            ("singular", wp.mat33(np.diag([0.0, 2.0, 3.0])), True),
+            ("nonfinite", wp.mat33(np.diag([np.inf, np.nan, 3.0])), True),
+            ("off_diagonal", wp.mat33(2.0, 0.25, 0.0, 0.25, 3.0, 0.0, 0.0, 0.0, 4.0), True),
+            ("strided_numpy", np.diag([1.0, 2.0, 3.0, 4.0, 5.0, 6.0])[::2, ::2], True),
+        )
+        for name, matrix, use_numpy in cases:
+            with self.subTest(name=name), np.errstate(all="raise"):
+                try:
+                    expected = wp.mat33(np.linalg.inv(np.asarray(matrix, dtype=np.float64).reshape(3, 3)))
+                except np.linalg.LinAlgError:
+                    expected = wp.mat33(0.0)
+                with mock.patch.object(np.linalg, "inv", wraps=np.linalg.inv) as invert:
+                    actual = _inverse_inertia(matrix)
+                self.assertEqual(bytes(actual), bytes(expected))
+                self.assertEqual(invert.call_count, int(use_numpy))
+
     def test_rotated_and_shifted_host_inertia(self):
         rng = np.random.default_rng(731)
         for i in range(16):

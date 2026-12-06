@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import struct
 import warnings
 from numbers import Real
 
@@ -51,9 +52,28 @@ _INERTIA_SYMMETRY_ATOL = 1.0e-8
 
 _MESH_INERTIA_TILE_SIZE = 256
 
+# Read diagonal elements as floats and off-diagonal elements as raw bits.
+# This lets signed zeros keep the same handling as the NumPy path.
+_INERTIA_DIAGONAL = struct.Struct("=fIIIfIIIf")
+_INERTIA_PACKED = struct.Struct("=9f")
+_MIN_INVERTIBLE_FLOAT32 = 1.0 / float(np.finfo(np.float32).max)
+
 
 def _inverse_inertia(inertia: wp.mat33) -> wp.mat33:
     """Invert on the host in float64, preserving Warp's zero result for singular tensors."""
+    if type(inertia) is wp.mat33:
+        xx, xy, xz, yx, yy, yz, zx, zy, zz = _INERTIA_DIAGONAL.unpack(inertia)
+        if not (xy | xz | yx | yz | zx | zy) and (
+            _MIN_INVERTIBLE_FLOAT32 <= xx < math.inf
+            and _MIN_INVERTIBLE_FLOAT32 <= yy < math.inf
+            and _MIN_INVERTIBLE_FLOAT32 <= zz < math.inf
+            # Exact cancellation yields negative zero when rounding downward.
+            and math.copysign(1.0, xx - xx) > 0.0
+        ):
+            return wp.mat33.from_buffer_copy(
+                _INERTIA_PACKED.pack(1.0 / xx, 0.0, 0.0, 0.0, 1.0 / yy, 0.0, 0.0, 0.0, 1.0 / zz)
+            )
+
     try:
         return wp.mat33(np.linalg.inv(np.asarray(inertia, dtype=np.float64).reshape(3, 3)))
     except np.linalg.LinAlgError:
