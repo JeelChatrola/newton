@@ -425,9 +425,7 @@ def store_mesh_inertia_sum(
     f_sum: wp.vec3,
     s_sum: wp.mat33,
     lane: int,
-    volume: wp.array[float],
-    first: wp.array[wp.vec3],
-    second: wp.array[wp.mat33],
+    moments: wp.array[wp.mat44],
 ):
     v_total = wp.tile_sum(wp.tile(v_sum))[0]
     fx_total = wp.tile_sum(wp.tile(f_sum[0]))[0]
@@ -444,18 +442,12 @@ def store_mesh_inertia_sum(
     s22_total = wp.tile_sum(wp.tile(s_sum[2, 2]))[0]
 
     if lane == 0:
-        volume[0] = v_total
-        first[0] = wp.vec3(fx_total, fy_total, fz_total)
-        second[0] = wp.mat33(
-            s00_total,
-            s01_total,
-            s02_total,
-            s10_total,
-            s11_total,
-            s12_total,
-            s20_total,
-            s21_total,
-            s22_total,
+        # The homogeneous moment matrix holds all three integrals in a single readback.
+        moments[0] = wp.matrix_from_rows(
+            wp.vec4(s00_total, s01_total, s02_total, fx_total),
+            wp.vec4(s10_total, s11_total, s12_total, fy_total),
+            wp.vec4(s20_total, s21_total, s22_total, fz_total),
+            wp.vec4(fx_total, fy_total, fz_total, v_total),
         )
 
 
@@ -465,9 +457,7 @@ def compute_solid_mesh_inertia(
     vertices: wp.array[wp.vec3],
     num_tris: int,
     # outputs
-    volume: wp.array[float],
-    first: wp.array[wp.vec3],
-    second: wp.array[wp.mat33],
+    moments: wp.array[wp.mat44],
 ):
     _block_id, lane = wp.tid()
 
@@ -485,7 +475,7 @@ def compute_solid_mesh_inertia(
         f_sum += f
         s_sum += s
 
-    store_mesh_inertia_sum(v_sum, f_sum, s_sum, lane, volume, first, second)
+    store_mesh_inertia_sum(v_sum, f_sum, s_sum, lane, moments)
 
 
 @wp.kernel(enable_backward=False)
@@ -495,9 +485,7 @@ def compute_hollow_mesh_inertia(
     thickness: wp.array[float],
     num_tris: int,
     # outputs
-    volume: wp.array[float],
-    first: wp.array[wp.vec3],
-    second: wp.array[wp.mat33],
+    moments: wp.array[wp.mat44],
 ):
     _block_id, lane = wp.tid()
 
@@ -568,7 +556,7 @@ def compute_hollow_mesh_inertia(
         f_sum += f_total
         s_sum += s_total
 
-    store_mesh_inertia_sum(v_sum, f_sum, s_sum, lane, volume, first, second)
+    store_mesh_inertia_sum(v_sum, f_sum, s_sum, lane, moments)
 
 
 def compute_inertia_mesh(
@@ -596,27 +584,28 @@ def compute_inertia_mesh(
             - volume: The signed volume of the mesh.
     """
 
-    indices = np.array(indices).flatten()
+    indices = np.array(indices, order="C").reshape(-1)
     num_tris = len(indices) // 3
 
     # Float32 tetrahedron sums about a distant origin cancel, so sum about the bounding-box
     # center of the referenced vertices.
-    vertices = np.asarray(vertices, dtype=np.float64).reshape(-1, 3)
+    vertices = np.asarray(vertices)
+    if vertices.dtype != np.float32:
+        vertices = np.asarray(vertices, dtype=np.float64)
+    vertices = vertices.reshape(-1, 3)
     reference = np.zeros(3)
     if num_tris > 0:
         referenced = np.zeros(len(vertices), dtype=bool)
         referenced[indices[: num_tris * 3]] = True
         used = vertices if referenced.all() else vertices[referenced]
-        columns = np.ascontiguousarray(used.T)  # axis-0 reductions over (N, 3) are slow
+        columns = np.ascontiguousarray(used.T, dtype=np.float64)  # contiguous per-axis reductions
         reference = 0.5 * (columns.min(axis=1) + columns.max(axis=1))
 
-    # Allocating for mass and inertia
-    com_warp = wp.zeros(1, dtype=wp.vec3)
-    I_warp = wp.zeros(1, dtype=wp.mat33)
-    vol_warp = wp.zeros(1, dtype=float)
-
-    wp_vertices = wp.array(vertices - reference, dtype=wp.vec3)
-    wp_indices = wp.array(indices, dtype=int)
+    moments = wp.empty(1, dtype=wp.mat44)
+    relative = np.empty(vertices.shape, dtype=np.float32)
+    np.subtract(vertices, reference, out=relative, dtype=np.float64)
+    wp_vertices = wp.array(relative, dtype=wp.vec3, copy=False)
+    wp_indices = wp.array(indices, dtype=int, copy=False)
 
     if is_solid:
         wp.launch_tiled(
@@ -627,36 +616,31 @@ def compute_inertia_mesh(
                 wp_vertices,
                 num_tris,
             ],
-            outputs=[
-                vol_warp,
-                com_warp,
-                I_warp,
-            ],
+            outputs=[moments],
             block_dim=_MESH_INERTIA_TILE_SIZE,
         )
     else:
         if isinstance(thickness, float):
-            thickness = [thickness] * len(vertices)
+            wp_thickness = wp.full(len(vertices), thickness, dtype=float)
+        else:
+            wp_thickness = wp.array(thickness, dtype=float)
         wp.launch_tiled(
             kernel=compute_hollow_mesh_inertia,
             dim=1,
             inputs=[
                 wp_indices,
                 wp_vertices,
-                wp.array(thickness, dtype=float),
+                wp_thickness,
                 num_tris,
             ],
-            outputs=[
-                vol_warp,
-                com_warp,
-                I_warp,
-            ],
+            outputs=[moments],
             block_dim=_MESH_INERTIA_TILE_SIZE,
         )
 
-    V_tot = float(vol_warp.numpy()[0])  # signed volume
-    F_tot = com_warp.numpy()[0].astype(np.float64)  # first moment about the reference point
-    S_tot = I_warp.numpy()[0].astype(np.float64)  # second moment about the reference point
+    result = moments.numpy()[0].astype(np.float64)
+    V_tot = float(result[3, 3])
+    F_tot = result[:3, 3]
+    S_tot = result[:3, :3]
 
     # If the winding is inward, flip signs
     if V_tot < 0:
@@ -671,9 +655,10 @@ def compute_inertia_mesh(
         com = F_tot
 
     S_tot *= density  # include density
-    I_reference = np.trace(S_tot) * np.eye(3) - S_tot  # inertia about the reference point
+    identity = np.eye(3)
+    I_reference = np.trace(S_tot) * identity - S_tot  # inertia about the reference point
     r = com
-    I_com = I_reference - mass * ((r @ r) * np.eye(3) - np.outer(r, r))
+    I_com = I_reference - mass * ((r @ r) * identity - np.outer(r, r))
 
     return mass, wp.vec3(*(com + reference)), wp.mat33(*I_com), V_tot
 

@@ -319,6 +319,12 @@ class TestInertia(unittest.TestCase):
                             self.assertTrue(np.array_equal(np.array(actual[2]), np.array(reference[2])))
                             self.assertEqual(actual[3], reference[3])
 
+                        # No triangle contributes to any of the three moments.
+                        mass, com, inertia, volume = compute_inertia_mesh(42.0, vertices, [], is_solid, thickness)
+                        self.assertEqual((mass, volume), (0.0, 0.0))
+                        np.testing.assert_array_equal(np.asarray(com), np.zeros(3))
+                        np.testing.assert_array_equal(np.asarray(inertia).reshape(3, 3), np.zeros((3, 3)))
+
     def test_cone_mesh_inertia(self):
         """Test cone inertia by comparing analytical formula with mesh computation."""
 
