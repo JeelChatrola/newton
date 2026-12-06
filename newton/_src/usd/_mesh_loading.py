@@ -589,11 +589,6 @@ def get_mesh(
                         f"Length of indices ({indices.shape[0]}) does not match length of faceVarying normals ({Nfv.shape[0]}) for mesh {prim.GetPath()}"
                     )
 
-                # Normalize corner normals (direction only)
-                nlen = np.linalg.norm(Nfv, axis=1, keepdims=True)
-                nlen = np.clip(nlen, 1e-30, None)
-                Ndir = Nfv / nlen
-
                 # faceVarying UVs carry one value per corner; if the count does
                 # not match, they can't be indexed per-corner, so drop them
                 # (matching the non-splitting UV path below).
@@ -618,9 +613,15 @@ def get_mesh(
                     if not uvs_facevarying:
                         corner_uvs = corner_uvs[indices]
 
-                points, indices, normals, uvs, split_sources = _split_corners_into_vertices(
-                    points, indices, Ndir, corner_uvs, vertex_splitting_angle_threshold_deg
+                split = _split_identical_corner_attributes(
+                    points, indices, Nfv, corner_uvs, vertex_splitting_angle_threshold_deg
                 )
+                if split is None:
+                    nlen = np.clip(np.linalg.norm(Nfv, axis=1, keepdims=True), 1e-30, None)
+                    split = _split_corners_into_vertices(
+                        points, indices, Nfv / nlen, corner_uvs, vertex_splitting_angle_threshold_deg
+                    )
+                points, indices, normals, uvs, split_sources = split
                 if return_source_point_indices:
                     source_point_indices = source_point_indices[split_sources]
                 # Vertex splitting creates a new per-vertex layout (and UVs
@@ -1117,11 +1118,17 @@ def _cluster_group_batch(
     cluster_sums = np.zeros((group_count, capacity, 3), dtype=np.float64)
     cluster_creator = np.zeros((group_count, capacity), dtype=np.int64)
     cluster_uvs = None if grouped_uvs is None else np.zeros((group_count, capacity, uv_channels), grouped_uvs.dtype)
-    cluster_count = np.zeros(group_count, dtype=np.int64)
+    # Each group's first corner always creates its first cluster.
+    cluster_sums[:, 0] = dirs[group_begin]
+    cluster_creator[:, 0] = order[group_begin]
+    if cluster_uvs is not None:
+        cluster_uvs[:, 0] = grouped_uvs[group_begin]
+    cluster_count = np.ones(group_count, dtype=np.int64)
     corner_offset = np.concatenate(([0], np.cumsum(sizes)[:-1]))
     cluster_of_corner = np.empty(int(sizes.sum()), dtype=np.int64)
+    cluster_of_corner[corner_offset] = 0
 
-    for rank in range(max_clusters):
+    for rank in range(1, max_clusters):
         # Sizes descend, so the groups that still have a corner at this rank form a prefix.
         active = np.arange(int(np.searchsorted(-sizes, -rank, side="left")))
         if len(active) <= _CLUSTER_SEQUENTIAL_GROUPS:
@@ -1218,6 +1225,50 @@ def _cluster_group_batch(
     if cluster_uvs is not None:
         clusters = (*clusters, cluster_uvs[valid])
     return cluster_count, (grouped_corner, cluster_of_corner), clusters
+
+
+def _split_identical_corner_attributes(
+    points: np.ndarray,
+    indices: np.ndarray,
+    normals: np.ndarray,
+    uvs: np.ndarray | None,
+    angle_threshold_deg: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray] | None:
+    """Collapse an exactly per-point corner encoding, preserving the grouped float64 reduction."""
+    # A seam among the first few corners rules out this path before allocating per-point storage.
+    sample = indices[:32]
+    order = np.argsort(sample, kind="stable")
+    left, right = order[:-1], order[1:]
+    if np.any((sample[left] == sample[right]) & np.any(normals[left] != normals[right], axis=1)):
+        return None
+    if not len(indices) or indices.min() < 0 or indices.max() >= len(points) or len(points) > len(indices):
+        return None
+    first = np.full(len(points), len(indices), dtype=np.intp)
+    np.minimum.at(first, indices, np.arange(len(indices)))
+    representatives = first[indices]
+    if not np.array_equal(normals.view(np.uint64), normals[representatives].view(np.uint64)):
+        return None
+    if uvs is not None and not np.array_equal(uvs, uvs[representatives]):
+        return None
+
+    # Reduce in the same source-point order and with the same lengths as the general path.
+    used = np.flatnonzero(first < len(indices))
+    counts = np.bincount(indices, minlength=len(points))[used]
+    directions = normals[first[used]]
+    if not np.isfinite(directions).all():
+        return None
+    directions /= np.clip(np.linalg.norm(directions, axis=1, keepdims=True), 1e-30, None)
+    starts = np.cumsum(counts) - counts
+    sums = np.add.reduceat(np.repeat(directions, counts, axis=0), starts, axis=0)
+    means = sums / np.clip(np.linalg.norm(sums, axis=1, keepdims=True), 1e-30, None)
+    if not np.all(np.einsum("ij,ij->i", directions, means) >= math.cos(math.radians(angle_threshold_deg) * 0.5)):
+        return None
+    by_creation = np.argsort(first[used])
+    sources = used[by_creation].astype(indices.dtype)
+    new_id = np.empty(len(points), dtype=indices.dtype)
+    new_id[sources] = np.arange(len(sources), dtype=indices.dtype)
+    new_uvs = None if uvs is None else uvs[first[sources]]
+    return points[sources], new_id[indices], means[by_creation].astype(np.float32), new_uvs, sources
 
 
 def _split_corners_into_vertices(
