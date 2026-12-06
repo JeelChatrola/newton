@@ -3171,24 +3171,6 @@ def _scalar_native_accumulate_elasticity(
     anchor_angles: wp.array[float],
 ):
     """Add the membrane, bending, and tet elasticity force and Hessian incident to a particle."""
-    adjacency = particle_adjacency.v_adj_tets
-    tet_begin = int(0)
-    num_adj_tets = int(0)
-    if tet_indices.shape[0] > 0:
-        tet_begin = particle_adjacency.v_adj_tets_offsets[particle_index]
-        tet_end = particle_adjacency.v_adj_tets_offsets[particle_index + 1]
-        num_adj_tets = (tet_end - tet_begin) >> 1
-    first_entry = _scalar_native_tet_head(adjacency, tet_begin, 0, num_adj_tets)
-    second_entry = _scalar_native_tet_head(adjacency, tet_begin, 1, num_adj_tets)
-    next_entry = _scalar_native_tet_head(adjacency, tet_begin, 2, num_adj_tets)
-    distant_entry = _scalar_native_tet_head(adjacency, tet_begin, 3, num_adj_tets)
-    first_material = _scalar_native_material(first_entry[0], tet_materials)
-    second_material = _scalar_native_material(second_entry[0], tet_materials)
-    next_material = _scalar_native_material(next_entry[0], tet_materials)
-    first_vertices = _scalar_native_vertices(first_entry[0], tet_indices)
-    second_vertices = _scalar_native_vertices(second_entry[0], tet_indices)
-    next_vertices = _scalar_native_vertices(next_entry[0], tet_indices)
-
     f, h = _accumulate_membrane(
         particle_index,
         dt,
@@ -3202,9 +3184,6 @@ def _scalar_native_accumulate_elasticity(
         f,
         h,
     )
-
-    current = _scalar_native_stage_tet(first_entry, first_material, first_vertices, tet_poses)
-    current_points = _scalar_native_stage_points(current, pos, pos_prev)
 
     f, h = _accumulate_bending(
         particle_index,
@@ -3221,6 +3200,27 @@ def _scalar_native_accumulate_elasticity(
         anchor_angles,
         anchor_angles.shape[0] != 0,
     )
+
+    if tet_indices.shape[0] == 0:
+        return f, h
+
+    adjacency = particle_adjacency.v_adj_tets
+    tet_begin = particle_adjacency.v_adj_tets_offsets[particle_index]
+    tet_end = particle_adjacency.v_adj_tets_offsets[particle_index + 1]
+    num_adj_tets = (tet_end - tet_begin) >> 1
+    first_entry = _scalar_native_tet_head(adjacency, tet_begin, 0, num_adj_tets)
+    second_entry = _scalar_native_tet_head(adjacency, tet_begin, 1, num_adj_tets)
+    next_entry = _scalar_native_tet_head(adjacency, tet_begin, 2, num_adj_tets)
+    distant_entry = _scalar_native_tet_head(adjacency, tet_begin, 3, num_adj_tets)
+    first_material = _scalar_native_material(first_entry[0], tet_materials)
+    second_material = _scalar_native_material(second_entry[0], tet_materials)
+    next_material = _scalar_native_material(next_entry[0], tet_materials)
+    first_vertices = _scalar_native_vertices(first_entry[0], tet_indices)
+    second_vertices = _scalar_native_vertices(second_entry[0], tet_indices)
+    next_vertices = _scalar_native_vertices(next_entry[0], tet_indices)
+
+    current = _scalar_native_stage_tet(first_entry, first_material, first_vertices, tet_poses)
+    current_points = _scalar_native_stage_points(current, pos, pos_prev)
 
     for slot in range(num_adj_tets):
         ahead_entry = _scalar_native_tet_head(adjacency, tet_begin, slot + 4, num_adj_tets)
