@@ -1196,6 +1196,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_q_prev = wp.zeros_like(
             model.particle_q, device=self.device
         )  # per-substep previous q (for velocity)
+        self._hinge_anchor_angles = None
         # Particle pose at the start of the coupled entry step, paired with
         # ``_coupling_body_q_prev_snapshot`` by the coupling harvest hooks.
         self._coupling_particle_q_prev_snapshot = wp.clone(model.particle_q, device=self.device)
@@ -2845,6 +2846,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             or self.model.spring_count > 0
             or self.model.attachment_particle_body_count > 0
         )
+        anchor_angles = self._prepare_hinge_anchor_angles(state_in)
         for iter_num in range(self.iterations):
             rigid_due = self.collision_pipeline is not None and self._rigid_collision_is_due(iter_num)
             soft_due = self.particle_enable_self_contact and self._self_contact_is_due(iter_num)
@@ -2867,7 +2869,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             if self.model.particle_count and (iter_num == 0 or accumulates_particle_forces or recording):
                 self.particle_forces.zero_()
                 self.particle_hessians.zero_()
-            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out, anchor_angles)
             # Mid-step collision detection reads the in-place particle iterate.
             if self.model.particle_count and (iter_num == self.iterations - 1 or recording):
                 wp.copy(state_out.particle_q, state_in.particle_q)
@@ -4194,6 +4196,38 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._refresh_body_particle_contact_state(contacts, refresh)
 
+    def _prepare_hinge_anchor_angles(self, state: State) -> wp.array[float] | None:
+        """Share per-step damping geometry across CPU color sweeps on larger meshes."""
+        model = self.model
+        if (
+            not self.device.is_cpu
+            or model.edge_count < 256
+            or model.edge_indices is None
+            or model.edge_bending_properties is None
+            or model.edge_indices.shape != (model.edge_count, 4)
+            or model.edge_bending_properties.shape != (model.edge_count, 2)
+            or self.iterations < 2
+            or self.collision_pipeline is not None
+            or self.device.is_capturing
+            or self.device.runtime.tape is not None
+            or state.requires_grad
+            or wp.config.verify_fp
+        ):
+            return None
+        properties = model.edge_bending_properties.numpy()
+        if not np.any((properties[:, 0] > 0.0) & (properties[:, 1] > 0.0)):
+            return None
+        if self._hinge_anchor_angles is None or self._hinge_anchor_angles.size != model.edge_count:
+            self._hinge_anchor_angles = wp.empty(model.edge_count, dtype=float, device=self.device)
+        wp.launch(
+            particle_vbd_kernels.compute_hinge_anchor_angles,
+            dim=model.edge_count,
+            inputs=[self.particle_q_prev, model.edge_indices, model.edge_bending_properties],
+            outputs=[self._hinge_anchor_angles],
+            device=self.device,
+        )
+        return self._hinge_anchor_angles
+
     def _launch_particle_elasticity(self, launch, group, dt, elastic_inputs, world_residual):
         if self.use_particle_tile_solve:
             per_block = self._tiled_elasticity_particles_per_block
@@ -4297,6 +4331,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         world_residual: wp.array[float] | None = None,
+        anchor_angles: wp.array[float] | None = None,
     ):
         """Solve one VBD iteration for particles."""
         model = self.model
@@ -4346,6 +4381,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.particle_hessians,
             self.model.particle_world,
         )
+        if not self.use_particle_tile_solve:
+            elastic_inputs += (anchor_angles,)
         if (
             (self.device.is_cpu or self.use_particle_tile_solve)
             and contacts is None

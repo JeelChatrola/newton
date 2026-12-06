@@ -599,6 +599,61 @@ def _normal_skew(norm: float, unit: wp.vec3, side: wp.vec3):
     return _mul_skew(projection, side)
 
 
+_HINGE_EDGE_EPS = wp.constant(1.0e-6)  # shortest hinge edge that gets a bending force [m]
+_HINGE_ASPECT_EPS = wp.constant(1.0e-2)  # minimum triangle height relative to the hinge edge
+_DEGENERATE_HINGE_ANGLE = wp.constant(4.0)  # outside atan2's [-pi, pi] range
+
+
+@wp.func
+def _hinge_anchor_angle(pos_anchor: wp.array[wp.vec3], vi0: int, vi1: int, vi2: int, vi3: int):
+    """Return the previous dihedral angle, or an out-of-range value for a degenerate hinge."""
+    x_prev0 = pos_anchor[vi0]
+    x_prev1 = pos_anchor[vi1]
+    x_prev2 = pos_anchor[vi2]
+    x_prev3 = pos_anchor[vi3]
+
+    x02_prev = x_prev2 - x_prev0
+    x03_prev = x_prev3 - x_prev0
+    x13_prev = x_prev3 - x_prev1
+    x12_prev = x_prev2 - x_prev1
+    e_prev = x_prev3 - x_prev2
+
+    n1_prev_raw = wp.cross(x02_prev, x03_prev)
+    n2_prev_raw = wp.cross(x13_prev, x12_prev)
+    n1_prev_norm = wp.length(n1_prev_raw)
+    n2_prev_norm = wp.length(n2_prev_raw)
+    e_prev_norm = wp.length(e_prev)
+    area_eps_prev = _HINGE_ASPECT_EPS * e_prev_norm * e_prev_norm
+    if e_prev_norm < _HINGE_EDGE_EPS or n1_prev_norm < area_eps_prev or n2_prev_norm < area_eps_prev:
+        return _DEGENERATE_HINGE_ANGLE
+
+    n1_prev = n1_prev_raw / n1_prev_norm
+    n2_prev = n2_prev_raw / n2_prev_norm
+    e_hat_prev = e_prev / e_prev_norm
+
+    sin_theta_prev = wp.dot(wp.cross(n1_prev, n2_prev), e_hat_prev)
+    cos_theta_prev = wp.dot(n1_prev, n2_prev)
+    return wp.atan2(sin_theta_prev, cos_theta_prev)
+
+
+@wp.kernel
+def compute_hinge_anchor_angles(
+    anchor: wp.array[wp.vec3],
+    indices: wp.array2d[int],
+    properties: wp.array2d[float],
+    angles: wp.array[float],
+):
+    """Evaluate the damping reference for all incident vertices and subsequent sweeps."""
+    edge = wp.tid()
+    angle = float(_DEGENERATE_HINGE_ANGLE)
+    if properties[edge, 0] > 0.0 and properties[edge, 1] > 0.0:
+        ids = wp.vec4i(indices[edge, 0], indices[edge, 1], indices[edge, 2], indices[edge, 3])
+        # A compacted view can retain rows outside its particle adjacency.
+        if wp.min(ids) >= 0 and wp.max(ids) < anchor.shape[0]:
+            angle = _hinge_anchor_angle(anchor, ids[0], ids[1], ids[2], ids[3])
+    angles[edge] = angle
+
+
 @wp.func
 def evaluate_dihedral_angle_based_bending_force_hessian(
     bending_index: int,
@@ -612,13 +667,12 @@ def evaluate_dihedral_angle_based_bending_force_hessian(
     damping: float,
     dt: float,
     selected_corner_only: bool = False,
+    previous_angle: float = 0.0,
+    has_previous_angle: bool = False,
 ):
     # Skip invalid edges (boundary edges with missing opposite vertices)
     if edge_indices[bending_index, 0] == -1 or edge_indices[bending_index, 1] == -1:
         return wp.vec3(0.0), wp.mat33(0.0)
-
-    edge_eps = 1.0e-6  # shortest hinge edge that gets a bending force [m]
-    aspect_eps = 1.0e-2  # smallest triangle height over the hinge edge, relative to the edge length
 
     vi0 = edge_indices[bending_index, 0]
     vi1 = edge_indices[bending_index, 1]
@@ -648,8 +702,8 @@ def evaluate_dihedral_angle_based_bending_force_hessian(
     # Early exit for degenerate cases. n1 and n2 are not normalized (their length is twice the triangle area), so
     # compare them with the squared edge length: a triangle is degenerate when its height is below aspect_eps
     # times the edge, at any mesh scale.
-    area_eps = aspect_eps * e_norm * e_norm
-    if e_norm < edge_eps or n1_norm < area_eps or n2_norm < area_eps:
+    area_eps = _HINGE_ASPECT_EPS * e_norm * e_norm
+    if e_norm < _HINGE_EDGE_EPS or n1_norm < area_eps or n2_norm < area_eps:
         return wp.vec3(0.0), wp.mat33(0.0)
 
     n1_hat = n1 / n1_norm
@@ -771,33 +825,11 @@ def evaluate_dihedral_angle_based_bending_force_hessian(
 
     if damping > 0.0:
         inv_dt = 1.0 / dt
-        x_prev0 = pos_anchor[vi0]
-        x_prev1 = pos_anchor[vi1]
-        x_prev2 = pos_anchor[vi2]
-        x_prev3 = pos_anchor[vi3]
-
-        x02_prev = x_prev2 - x_prev0
-        x03_prev = x_prev3 - x_prev0
-        x13_prev = x_prev3 - x_prev1
-        x12_prev = x_prev2 - x_prev1
-        e_prev = x_prev3 - x_prev2
-
-        n1_prev_raw = wp.cross(x02_prev, x03_prev)
-        n2_prev_raw = wp.cross(x13_prev, x12_prev)
-        n1_prev_norm = wp.length(n1_prev_raw)
-        n2_prev_norm = wp.length(n2_prev_raw)
-        e_prev_norm = wp.length(e_prev)
-        area_eps_prev = aspect_eps * e_prev_norm * e_prev_norm
-        if e_prev_norm < edge_eps or n1_prev_norm < area_eps_prev or n2_prev_norm < area_eps_prev:
+        theta_prev = previous_angle
+        if not has_previous_angle:
+            theta_prev = _hinge_anchor_angle(pos_anchor, vi0, vi1, vi2, vi3)
+        if theta_prev == _DEGENERATE_HINGE_ANGLE:
             return bending_force, bending_hessian
-
-        n1_prev = n1_prev_raw / n1_prev_norm
-        n2_prev = n2_prev_raw / n2_prev_norm
-        e_hat_prev = e_prev / e_prev_norm
-
-        sin_theta_prev = wp.dot(wp.cross(n1_prev, n2_prev), e_hat_prev)
-        cos_theta_prev = wp.dot(n1_prev, n2_prev)
-        theta_prev = wp.atan2(sin_theta_prev, cos_theta_prev)
 
         dtheta = theta - theta_prev
         if dtheta > 3.141592653589793:
@@ -1624,6 +1656,8 @@ def _accumulate_bending(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    anchor_angles: wp.array[float],
+    use_anchor_angles: bool,
 ) -> tuple[wp.vec3, wp.mat33]:
     if edge_indices.shape[0] > 0:
         for i_adj_edge in range(get_vertex_num_adjacent_edges(particle_adjacency, particle_index)):
@@ -1631,6 +1665,9 @@ def _accumulate_bending(
                 particle_adjacency, particle_index, i_adj_edge
             )
             if edge_bending_properties[nei_edge_index, 0] > 0.0:
+                previous_angle = float(0.0)
+                if use_anchor_angles and edge_bending_properties[nei_edge_index, 1] > 0.0:
+                    previous_angle = anchor_angles[nei_edge_index]
                 f_edge, h_edge = evaluate_dihedral_angle_based_bending_force_hessian(
                     nei_edge_index,
                     vertex_order_on_edge,
@@ -1643,6 +1680,8 @@ def _accumulate_bending(
                     edge_bending_properties[nei_edge_index, 1],
                     dt,
                     True,
+                    previous_angle,
+                    use_anchor_angles,
                 )
 
                 f = f + f_edge
@@ -1670,6 +1709,8 @@ def accumulate_elasticity_force_and_hessian(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    anchor_angles: wp.array[float],
+    use_anchor_angles: bool = False,
 ):
     """Add the membrane, bending, and tet elasticity force and Hessian incident to a particle."""
     f, h = _accumulate_membrane(
@@ -1698,6 +1739,8 @@ def accumulate_elasticity_force_and_hessian(
         particle_adjacency,
         f,
         h,
+        anchor_angles,
+        use_anchor_angles,
     )
 
     if tet_indices.shape[0] > 0:
@@ -1799,6 +1842,7 @@ def step_particle_body_attachment_lambda_rho(
             adjacency,
             wp.vec3(0.0),
             material_h,
+            edge_rest_angles,  # unused without prepared damping angles
         )
         spring_count = int(0)
         if spring_indices.shape[0] > 0:
@@ -3124,6 +3168,7 @@ def _scalar_native_accumulate_elasticity(
     particle_adjacency: MeshAdjacencyData,
     f: wp.vec3,
     h: wp.mat33,
+    anchor_angles: wp.array[float],
 ):
     """Add the membrane, bending, and tet elasticity force and Hessian incident to a particle."""
     adjacency = particle_adjacency.v_adj_tets
@@ -3173,6 +3218,8 @@ def _scalar_native_accumulate_elasticity(
         particle_adjacency,
         f,
         h,
+        anchor_angles,
+        anchor_angles.shape[0] != 0,
     )
 
     for slot in range(num_adj_tets):
@@ -3231,6 +3278,7 @@ def solve_elasticity(
     particle_forces: wp.array[wp.vec3],
     particle_hessians: wp.array[wp.mat33],
     particle_world: wp.array[wp.int32],
+    anchor_angles: wp.array[float],
     # output
     particle_displacements: wp.array[wp.vec3],
     world_residual: wp.array[float],
@@ -3276,6 +3324,7 @@ def solve_elasticity(
         particle_adjacency,
         f,
         h,
+        anchor_angles,
     )
 
     # fmt: off
