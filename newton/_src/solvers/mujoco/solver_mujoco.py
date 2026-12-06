@@ -21,6 +21,7 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
+from ...core.launch import LaunchCache
 from ...core.types import MAXVAL, Axis, override, vec5, vec10
 from ...exceptions import NewtonDeprecationWarning, NewtonWarning
 from ...geometry import GeoType, Mesh, ParticleFlags, ShapeFlags
@@ -550,6 +551,26 @@ _SEPARATE_WORLDS_DEPRECATION_MSG = (
     "Stepping only the first world of a multi-world model with use_mujoco_cpu=True "
     "has no replacement; build a single-world model instead."
 )
+
+
+class _NativeStepBuffers:
+    """Float32 staging buffers for one CPU MuJoCo data object."""
+
+    def __init__(self, data, device):
+        self.data = data
+        self.ctrl = wp.empty((1, len(data.ctrl)), dtype=float, device=device)
+        self.qfrc = wp.empty((1, len(data.qfrc_applied)), dtype=float, device=device)
+        self.xfrc = wp.empty((1, len(data.xfrc_applied)), dtype=wp.spatial_vector, device=device)
+        self.qpos = wp.empty((1, len(data.qpos)), dtype=float, device=device)
+        self.qvel = wp.empty((1, len(data.qvel)), dtype=float, device=device)
+        # CPU numpy() views share these allocations, including after kernel writes.
+        self.ctrl_host = self.ctrl.numpy()[0]
+        self.qfrc_host = self.qfrc.numpy()[0]
+        self.xfrc_host = self.xfrc.numpy()[0]
+        self.qpos_host = self.qpos.numpy()[0]
+        self.qvel_host = self.qvel.numpy()[0]
+        # Solvers typically alternate input and output state objects.
+        self.launches = (LaunchCache(), LaunchCache())
 
 
 class SolverMuJoCo(SolverBase, CouplingInterface):
@@ -5130,6 +5151,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         if enable_sleeping:
             enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
+        self._step = 0
+        self._native_step_buffers = None
         self.use_mujoco_cpu = use_mujoco_cpu
         # Compiled midphase boxes and inertial frames; every BVH refit starts from these.
         self._canonical_bvh_aabb: np.ndarray | None = None
@@ -5277,7 +5300,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._contact_tid_to_cid = wp.full(map_size, -1, dtype=wp.int32, device=self.device)
         self._initial_model_sync = False
         self._update_data_interval = 1 if update_data_interval is None else update_data_interval
-        self._step = 0
 
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
@@ -6468,12 +6490,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Check if the data is a mujoco_warp Data object
         return hasattr(data, "nworld")
 
+    def _native_buffers_for(self, mj_data, device):
+        if not device.is_cpu or device.runtime.tape is not None or device.is_capturing:
+            return None
+        buffers = self._native_step_buffers
+        if buffers is None or buffers.data is not mj_data:
+            buffers = self._native_step_buffers = _NativeStepBuffers(mj_data, device)
+        return buffers
+
     def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
         apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
         if not apply_control:
             control = None
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
+        buffers = None if is_mjwarp else self._native_buffers_for(mj_data, model.device)
+        launch = wp.launch if buffers is None else buffers.launches[self._step % 2]
         single_world_template = False
         if is_mjwarp:
             ctrl = mj_data.ctrl
@@ -6482,9 +6514,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             nworld = mj_data.nworld
         else:
             single_world_template = self.mj_q_start.shape[0] < model.joint_count
-            ctrl = wp.zeros((1, len(mj_data.ctrl)), dtype=wp.float32, device=model.device)
-            qfrc = wp.zeros((1, len(mj_data.qfrc_applied)), dtype=wp.float32, device=model.device)
-            xfrc = wp.zeros((1, len(mj_data.xfrc_applied)), dtype=wp.spatial_vector, device=model.device)
+            if buffers is None:
+                ctrl = wp.zeros((1, len(mj_data.ctrl)), dtype=wp.float32, device=model.device)
+                qfrc = wp.zeros((1, len(mj_data.qfrc_applied)), dtype=wp.float32, device=model.device)
+                xfrc = wp.zeros((1, len(mj_data.xfrc_applied)), dtype=wp.spatial_vector, device=model.device)
+            else:
+                ctrl, qfrc, xfrc = buffers.ctrl, buffers.qfrc, buffers.xfrc
+                buffers.ctrl_host.fill(0)
+                buffers.qfrc_host.fill(0)
+                buffers.xfrc_host.fill(0)
             nworld = 1
         joints_per_world = (
             model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
@@ -6506,7 +6544,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mujoco_attrs = getattr(model, "mujoco", None)
                 dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
 
-                wp.launch(
+                launch(
                     apply_mjc_control_kernel,
                     dim=(nworld, nu),
                     inputs=[
@@ -6532,7 +6570,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     ],
                     device=model.device,
                 )
-            wp.launch(
+            launch(
                 apply_mjc_qfrc_kernel,
                 dim=(nworld, joints_per_world),
                 inputs=[
@@ -6556,7 +6594,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # Runs every step, also without body forces: the free-joint kernel below adds to xfrc_applied.
         nbody = self.mjc_body_to_newton.shape[1]
-        wp.launch(
+        launch(
             apply_mjc_body_f_kernel,
             dim=(nworld, nbody),
             inputs=[
@@ -6572,7 +6610,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if control is not None and control.joint_f is not None:
             # Free/DISTANCE joint forces are applied via xfrc_applied to preserve COM-wrench semantics.
             nbody = self.mjc_body_to_newton.shape[1]
-            wp.launch(
+            launch(
                 apply_mjc_free_joint_f_to_body_f_kernel,
                 dim=(nworld, nbody),
                 inputs=[
@@ -6588,7 +6626,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         apply_particle_f = state.particle_f is not None and self._particle_qvel_adr.shape[0] > 0
         if apply_particle_f:
-            wp.launch(
+            launch(
                 apply_mjc_particle_f_kernel,
                 dim=(nworld, self._particle_qvel_adr.shape[0]),
                 inputs=[state.particle_f, self._particle_qvel_adr],
@@ -6596,11 +6634,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 device=model.device,
             )
         if not is_mjwarp:
-            mj_data.xfrc_applied = xfrc.numpy()
+            mj_data.xfrc_applied = xfrc.numpy() if buffers is None else buffers.xfrc_host
             if apply_control:
-                mj_data.ctrl[:] = ctrl.numpy().flatten()
+                mj_data.ctrl[:] = ctrl.numpy().flatten() if buffers is None else buffers.ctrl_host
             if apply_control or apply_particle_f:
-                mj_data.qfrc_applied[:] = qfrc.numpy()
+                mj_data.qfrc_applied[:] = qfrc.numpy() if buffers is None else buffers.qfrc_host
 
     def _update_mjc_data(
         self,
@@ -6617,6 +6655,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 after a joint-frame notification.
         """
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
+        buffers = None if is_mjwarp else self._native_buffers_for(mj_data, model.device)
+        launch = wp.launch if buffers is None else buffers.launches[self._step % 2]
         single_world_template = False
         if is_mjwarp:
             # we have an MjWarp Data object
@@ -6634,8 +6674,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             assert len(mj_data.qpos) >= expected_qpos, (
                 f"MuJoCo qpos size ({len(mj_data.qpos)}) < expected joint coords ({expected_qpos})"
             )
-            qpos = wp.empty((1, len(mj_data.qpos)), dtype=wp.float32, device=model.device)
-            qvel = wp.empty((1, len(mj_data.qvel)), dtype=wp.float32, device=model.device)
+            if buffers is None:
+                qpos = wp.empty((1, len(mj_data.qpos)), dtype=wp.float32, device=model.device)
+                qvel = wp.empty((1, len(mj_data.qvel)), dtype=wp.float32, device=model.device)
+            else:
+                qpos, qvel = buffers.qpos, buffers.qvel
+                # Masked or unmapped coordinates retain MuJoCo's current values.
+                buffers.qpos_host[:] = mj_data.qpos
+                buffers.qvel_host[:] = mj_data.qvel
             nworld = 1
         source = model if state is None else state
         joint_q = source.joint_q
@@ -6651,7 +6697,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mocap_root_moved = self._mocap_root_moved if is_mjwarp and jnt_mocap is not None else None
         if mocap_root_moved is not None:
             mocap_root_moved.zero_()
-        wp.launch(
+        launch(
             convert_warp_coords_to_mj_kernel,
             dim=(nworld, joints_per_world),
             inputs=[
@@ -6694,7 +6740,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 body_pos = self.mjw_model.body_pos
             else:
                 body_pos = wp.array(self.mj_model.body_pos[None], dtype=wp.vec3, device=model.device)
-            wp.launch(
+            launch(
                 convert_warp_particles_to_mj_kernel,
                 dim=(nworld, self._particle_qpos_adr.shape[0]),
                 inputs=[
@@ -6716,14 +6762,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         if sleep_redirect:
             self._sleep_tree_changed.zero_()
-            wp.launch(
+            launch(
                 copy_qpos_and_detect_tree_change_kernel,
                 dim=qpos.shape,
                 inputs=[self._sleep_qpos, world_mask, 1.0e-6, self._sleep_qpos_treeid],
                 outputs=[qpos, self._sleep_tree_changed],
                 device=model.device,
             )
-            wp.launch(
+            launch(
                 wake_changed_trees_kernel,
                 dim=nworld,
                 inputs=[
@@ -6736,8 +6782,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
 
         if not is_mjwarp:
-            mj_data.qpos[:] = qpos.numpy().flatten()[: len(mj_data.qpos)]
-            mj_data.qvel[:] = qvel.numpy().flatten()[: len(mj_data.qvel)]
+            mj_data.qpos[:] = qpos.numpy().flatten()[: len(mj_data.qpos)] if buffers is None else buffers.qpos_host
+            mj_data.qvel[:] = qvel.numpy().flatten()[: len(mj_data.qvel)] if buffers is None else buffers.qvel_host
 
     def _step_mujoco_cpu_with_observables(self, state_out: State, observables: SolverBase.Observables | None):
         """Export MuJoCo CPU dynamics from the forward solve before integration."""
@@ -6845,6 +6891,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             observables: Optional solver observable arrays to populate.
         """
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
+        buffers = None if is_mjwarp else self._native_buffers_for(mj_data, model.device)
+        launch = wp.launch if buffers is None else buffers.launches[self._step % 2]
         single_world_template = False
         if is_mjwarp:
             # we have an MjWarp Data object
@@ -6854,15 +6902,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         else:
             # we have an MjData object from Mujoco
             single_world_template = self.mj_q_start.shape[0] < model.joint_count
-            qpos = wp.array([mj_data.qpos], dtype=wp.float32, device=model.device)
-            qvel = wp.array([mj_data.qvel], dtype=wp.float32, device=model.device)
+            if buffers is None:
+                qpos = wp.array([mj_data.qpos], dtype=wp.float32, device=model.device)
+                qvel = wp.array([mj_data.qvel], dtype=wp.float32, device=model.device)
+            else:
+                qpos, qvel = buffers.qpos, buffers.qvel
+                buffers.qpos_host[:] = mj_data.qpos
+                buffers.qvel_host[:] = mj_data.qvel
             nworld = 1
         joints_per_world = (
             model.joint_count // model.world_count if single_world_template else model.joint_count // nworld
         )
         mujoco_attrs = getattr(model, "mujoco", None)
         dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
-        wp.launch(
+        launch(
             convert_mj_coords_to_warp_kernel,
             dim=(nworld, joints_per_world),
             inputs=[
@@ -6888,7 +6941,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=model.device,
         )
         if self._particle_qpos_adr.shape[0]:
-            wp.launch(
+            launch(
                 convert_mj_particles_to_warp_kernel,
                 dim=(nworld, self._particle_qpos_adr.shape[0]),
                 inputs=[
@@ -6931,7 +6984,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 mj_qfrc = getattr(mj_data, kind)
             elif is_mjwarp:
                 self._mjw_qfrc_frictionloss.zero_()
-                wp.launch(
+                launch(
                     frictionloss_force_from_efc_kernel,
                     dim=(nworld, mj_data.njmax),
                     inputs=[

@@ -2757,6 +2757,31 @@ def test_xpbd_body_pair_reduction_on_curved_support(test, device):
     test.assertLess(outcomes[1][1], max(2 * outcomes[0][1], 0.01))
 
 
+def test_free_body_contact_updates_both_state_buffers(test, device):
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.09), wp.quat_identity()))
+    builder.add_shape_box(body, xform=wp.transform((0.04, 0.01, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1)
+    builder.body_qd[body] = wp.spatial_vector(0.03, 0.32, 0.07, 0.4, 0.9, -0.3)
+    model = builder.finalize(device=device)
+    pipeline = newton.CollisionPipeline(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+
+    def run(use_free_joint_path):
+        solver = newton.solvers.SolverXPBD(model, iterations=3, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+        test.assertTrue(solver._free_joints_only)
+        solver._free_joints_only = use_free_joint_path
+        state_in, state_out = model.state(), model.state()
+        contacts, control = pipeline.contacts(), model.control()
+        for _ in range(4):
+            pipeline.collide(state_in, contacts)
+            solver.step(state_in, state_out, control, contacts, 1.0 / 240.0)
+            state_in, state_out = state_out, state_in
+        return [getattr(state, field).numpy() for state in (state_in, state_out) for field in ("body_q", "body_qd")]
+
+    for actual, expected in zip(run(True), run(False), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
 class TestSolverXPBD(unittest.TestCase):
     def test_small_cpu_particle_grid_wraparound(self):
         """Match a large grid when interleaved contact clusters wrap onto the same buckets."""
@@ -3148,6 +3173,15 @@ add_function_test(
     TestSolverXPBD,
     "test_xpbd_body_pair_reduction_on_curved_support",
     test_xpbd_body_pair_reduction_on_curved_support,
+    devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverXPBD,
+    "test_free_body_contact_updates_both_state_buffers",
+    test_free_body_contact_updates_both_state_buffers,
     devices=devices,
     check_output=False,
 )

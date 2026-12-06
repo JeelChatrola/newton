@@ -13,6 +13,12 @@ from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_t
 
 
 class TestQuatBetweenAxes(unittest.TestCase):
+    def test_axis_pair_returns_independent_quaternions(self):
+        first = quat_between_axes("x", "z")
+        expected = bytes(first)
+        first[0] = 17.0
+        self.assertEqual(bytes(quat_between_axes("x", "z")), expected)
+
     def test_three_axis_sequence_applies_rotations_in_order(self):
         """Apply each pairwise rotation to a vector in sequence."""
         vector = wp.vec3(0.0, 0.0, 1.0)

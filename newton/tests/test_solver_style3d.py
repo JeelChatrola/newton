@@ -245,35 +245,39 @@ def test_high_valence_pd_matrix(test, device):
             _assert_pd_matrix(test, model, solver)
 
 
-class TestSolverStyle3D(unittest.TestCase):
-    def test_cpu_pcg_reads_current_hessian_products(self):
-        """Match each iteration's CPU residual and search direction with the recorded differentiable solve."""
-        dim = 8
-        matrix = linear.SparseMatrixELL()
-        matrix.num_nz = wp.zeros(dim, dtype=int, device="cpu")
-        matrix.nz_ell = wp.zeros((2, dim), dtype=linear.NonZeroEntry, device="cpu")
-        diagonal = wp.empty(dim, dtype=float, device="cpu")
-        rhs = wp.empty(dim, dtype=wp.vec3, device="cpu")
-        guess = wp.empty_like(rhs)
-        wp.launch(linear.generate_test_data_kernel, dim, [dim, 5.0, matrix, diagonal, rhs, guess], device="cpu")
-        inverse = wp.full(dim, 0.2, dtype=float, device="cpu")
-        first = wp.full(dim, wp.vec3(0.01), dtype=wp.vec3, device="cpu")
-        second = wp.full(dim, wp.vec3(0.02), dtype=wp.vec3, device="cpu")
+def test_pcg_reads_current_hessian_products(test, device):
+    """Match the residual and search direction with the recorded differentiable solve."""
+    dim = 8
+    matrix = linear.SparseMatrixELL()
+    matrix.num_nz = wp.zeros(dim, dtype=int, device=device)
+    matrix.nz_ell = wp.zeros((2, dim), dtype=linear.NonZeroEntry, device=device)
+    diagonal = wp.empty(dim, dtype=float, device=device)
+    rhs = wp.empty(dim, dtype=wp.vec3, device=device)
+    guess = wp.empty_like(rhs)
+    wp.launch(linear.generate_test_data_kernel, dim, [dim, 5.0, matrix, diagonal, rhs, guess], device=device)
+    first = wp.full(dim, wp.vec3(0.01), dtype=wp.vec3, device=device)
+    second = wp.full(dim, wp.vec3(0.02), dtype=wp.vec3, device=device)
 
-        def solve():
-            pcg = linear.PcgSolver(dim, "cpu", maxIter=4)
+    def solve():
+        pcg = linear.PcgSolver(dim, device, maxIter=4)
+        results = []
+        for iterations in (4, 2):
+            inverse = wp.full(dim, 1.0 / (iterations + 1), dtype=float, device=device)
             x = wp.empty_like(guess)
-            # One product for x0, then a fresh callback result for each of four iterations.
+            # x0 and each iteration may have different product storage or no contribution.
             products = iter([first, second, None, second, first])
-            pcg.solve(matrix, diagonal, guess, rhs, inverse, x, 4, lambda _: next(products))
-            return [a.numpy().copy() for a in (x, pcg.r, pcg.z, pcg.p, pcg.Ap, pcg.rTz, pcg.pTAp)]
+            pcg.solve(matrix, diagonal, guess, rhs, inverse, x, iterations, lambda _, products=products: next(products))
+            results.extend(a.numpy().copy() for a in (x, pcg.r, pcg.z, pcg.p, pcg.Ap, pcg.rTz, pcg.pTAp))
+        return results
 
-        eager = solve()
-        with wp.Tape():
-            recorded = solve()
-        for actual, expected in zip(eager, recorded, strict=True):
-            np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+    eager = solve()
+    with wp.Tape():
+        recorded = solve()
+    for actual, expected in zip(eager, recorded, strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
 
+
+class TestSolverStyle3D(unittest.TestCase):
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
         self.assertEqual(_compute_max_neighbors(0, [], []), 0)
@@ -499,6 +503,14 @@ def test_global_particles_use_global_gravity(test, device):
 
 devices = get_test_devices()
 
+
+add_function_test(
+    TestSolverStyle3D,
+    "test_pcg_reads_current_hessian_products",
+    test_pcg_reads_current_hessian_products,
+    devices=devices,
+    check_output=False,
+)
 
 add_function_test(
     TestSolverStyle3D,

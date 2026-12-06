@@ -29,6 +29,7 @@ import warp as wp
 
 from ..core import quat_between_axes
 from ..core._warnings import _external_warning_stacklevel
+from ..core.host_transform import transform_inverse, transform_multiply, transform_vector
 from ..core.types import Axis, Transform
 from ..geometry import Mesh, ShapeFlags, compute_inertia_sphere
 from ..sim.builder import ModelBuilder
@@ -1009,7 +1010,7 @@ def parse_usd(
         body_prim = stage.GetPrimAtPath(body_path)
         body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
         target_world = usd.get_transform(target_prim, local=False, xform_cache=xform_cache)
-        local_tf = wp.transform_inverse(body_world) * target_world
+        local_tf = transform_multiply(transform_inverse(body_world), target_world)
         return (body_idx, local_tf.p)
 
     def _get_first_target(prim: Usd.Prim, rel_name: str) -> str:
@@ -1437,12 +1438,12 @@ def parse_usd(
             rot = rigid_body_desc.rotation
             origin = wp.transform(rigid_body_desc.position, usd.value_to_warp(rot))
             if incoming_xform is not None:
-                origin = wp.mul(incoming_xform, origin)
+                origin = transform_multiply(incoming_xform, origin)
         path = str(prim.GetPath())
 
         is_kinematic = rigid_body_desc.kinematicBody
-        linear_velocity = wp.transform_vector(origin, wp.vec3(*rigid_body_desc.linearVelocity))
-        angular_velocity = wp.transform_vector(
+        linear_velocity = transform_vector(origin, wp.vec3(*rigid_body_desc.linearVelocity))
+        angular_velocity = transform_vector(
             origin,
             DegreesToRadian * wp.vec3(*rigid_body_desc.angularVelocity),
         )

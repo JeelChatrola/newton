@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import warp as wp
 
+from ...core.launch import LaunchCache
 from ...core.types import override
 from ...geometry.sdf_planar_recovery import empty_mesh_recovery
 from ...sim import Contacts, Control, JointType, Model, ModelFlags, State, StateFlags
@@ -19,6 +20,7 @@ from .kernels import (
     accumulate_weighted_contact_impulse,
     apply_body_delta_velocities,
     apply_body_deltas,
+    apply_free_body_contact_deltas,
     apply_joint_forces,
     apply_particle_deltas,
     apply_particle_shape_restitution,
@@ -234,6 +236,9 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._rigid_restitution_enabled = False
         self._refresh_rigid_restitution_enabled()
 
+        self._refresh_free_joint_types()
+        self._step_commands = LaunchCache()
+        self._body_delta_commands = (LaunchCache(), LaunchCache())
         self._has_joint_mimics = has_supported_joint_mimics(model, "SolverXPBD")
         if self._has_joint_mimics:
             self._set_module_options(module_options, module=solve_joint_mimics.module)
@@ -286,6 +291,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         """
         self._ensure_restitution_module_options()
         self._apply_module_options()
+        if flags & ModelFlags.JOINT_PROPERTIES:
+            self._refresh_free_joint_types()
         if flags & ModelFlags.TENDON_PROPERTIES:
             self._refresh_tendon_properties()
         if flags & (ModelFlags.BODY_PROPERTIES | ModelFlags.BODY_INERTIAL_PROPERTIES):
@@ -297,6 +304,17 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
     def _non_graphable_model_flags(self) -> int:
         # The tendon refresh validates on the host and rebuilds the tendon reset state.
         return int(ModelFlags.TENDON_PROPERTIES) if self.model.tendon_count > 0 else 0
+
+    def _refresh_free_joint_types(self) -> None:
+        model = self.model
+        self._known_joint_types = model.joint_type
+        self._free_joints_only = (
+            model.joint_count > 0
+            and model.joint_coord_count == 7 * model.joint_count
+            and model.joint_dof_count == 6 * model.joint_count
+            and not model.device.is_capturing
+            and (model.joint_type.numpy() == int(JointType.FREE)).all()
+        )
 
     def _refresh_rigid_restitution_enabled(self) -> None:
         restitution = self.model.shape_material_restitution
@@ -405,6 +423,9 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         rigid_contact_inv_weight: wp.array = None,
     ):
         with wp.ScopedTimer("apply_body_deltas", False):
+            launch = wp.launch
+            if not state_in.requires_grad and not model.device.is_capturing and model.device.runtime.tape is None:
+                launch = self._body_delta_commands[self._body_delta_counter]
             if state_in.requires_grad:
                 body_q = state_out.body_q
                 body_qd = state_out.body_qd
@@ -424,7 +445,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     new_body_qd = state_out.body_qd
                 self._body_delta_counter = 1 - self._body_delta_counter
 
-            wp.launch(
+            launch(
                 kernel=apply_body_deltas,
                 dim=model.body_count,
                 inputs=[
@@ -485,6 +506,19 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._body_delta_counter = 0
 
         model = self.model
+        launch = wp.launch
+        if not requires_grad and not model.device.is_capturing and model.device.runtime.tape is None:
+            launch = self._step_commands
+        pair_free_body_updates = (
+            self._free_joints_only
+            and model.joint_type is self._known_joint_types
+            and model.particle_count == 0
+            and model.tendon_segment_count == 0
+            and not self._has_joint_mimics
+            and contacts is not None
+            and not requires_grad
+            and model.device.runtime.tape is None
+        )
         body_parent_f = (
             observables.body_parent_f
             if observables is not None and observables.is_requested(SolverBase.ObservableKind.BODY_PARENT_F)
@@ -623,7 +657,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     # the iteration loop.  Together they recover the total
                     # wrench transmitted to the child body, matching the
                     # ``Observables.body_parent_f`` convention.
-                    wp.launch(
+                    launch(
                         kernel=apply_joint_forces,
                         dim=model.joint_count,
                         inputs=[
@@ -884,7 +918,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             contacts.contact_generation,
                         ]
                         if contact_delta is None:
-                            wp.launch(
+                            launch(
                                 kernel=solve_body_contact_positions,
                                 dim=contacts.rigid_contact_max,
                                 inputs=contact_inputs,
@@ -895,14 +929,14 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             if requires_grad and i > 0:
                                 contact_delta = wp.empty_like(contact_delta)
                                 contact_active = wp.empty_like(contact_active)
-                            wp.launch(
+                            launch(
                                 kernel=solve_body_contact_positions_per_contact,
                                 dim=contacts.rigid_contact_max,
                                 inputs=contact_inputs,
                                 outputs=[contact_delta, contact_active, contact_impulse_iter],
                                 device=model.device,
                             )
-                            wp.launch(
+                            launch(
                                 kernel=gather_body_contact_deltas,
                                 dim=model.body_count,
                                 inputs=[
@@ -941,15 +975,35 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                         # print(rigid_active_contact_distance.numpy().flatten())
 
-                        body_q, body_qd = self._apply_body_deltas(
-                            model, state_in, state_out, body_deltas, dt, rigid_contact_inv_weight
-                        )
+                        if pair_free_body_updates:
+                            launch(
+                                apply_free_body_contact_deltas,
+                                dim=model.body_count,
+                                inputs=[
+                                    state_out.body_q,
+                                    state_out.body_qd,
+                                    model.body_com,
+                                    model.body_inertia,
+                                    self.body_inv_mass_effective,
+                                    self.body_inv_inertia_effective,
+                                    body_deltas,
+                                    rigid_contact_inv_weight,
+                                    dt,
+                                ],
+                                outputs=[state_in.body_q, state_in.body_qd],
+                                device=model.device,
+                            )
+                            body_q, body_qd = state_out.body_q, state_out.body_qd
+                        else:
+                            body_q, body_qd = self._apply_body_deltas(
+                                model, state_in, state_out, body_deltas, dt, rigid_contact_inv_weight
+                            )
 
-                    if model.joint_count:
+                    if model.joint_count and not pair_free_body_updates:
                         if requires_grad:
                             body_deltas = wp.zeros_like(body_deltas)
 
-                        wp.launch(
+                        launch(
                             kernel=solve_body_joints,
                             dim=model.joint_count,
                             inputs=[

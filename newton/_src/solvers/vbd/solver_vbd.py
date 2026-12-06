@@ -14,6 +14,7 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
+from ...core.launch import LaunchCache
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
@@ -1203,6 +1204,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # solver and the collision pipeline both use it, so it is uploaded only once).
         if self.model.soft_mesh_adjacency_device is None:
             raise ValueError("model.soft_mesh_adjacency_device is missing; finalize the model with ModelBuilder.")
+        self._particle_color_launches = []
         self.particle_adjacency = self.model.soft_mesh_adjacency_device
 
         # Self-contact settings (particle_enable_self_contact is set pre-super)
@@ -4212,8 +4214,12 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_forces.zero_()
         self.particle_hessians.zero_()
 
+        color_count = len(model.particle_color_groups)
+        if len(self._particle_color_launches) != color_count:
+            self._particle_color_launches = [LaunchCache() for _ in range(color_count)]
+
         # Iterate over color groups
-        for color in range(len(self.model.particle_color_groups)):
+        for color, launch in enumerate(self._particle_color_launches):
             if model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=accumulate_body_particle_attachment_force_and_hessian,
@@ -4363,7 +4369,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 particle_count_in_color = self.model.particle_color_groups[color].size
                 per_block = self._tiled_elasticity_particles_per_block
                 blocks = (particle_count_in_color + per_block - 1) // per_block
-                wp.launch(
+                launch(
                     kernel=self._tiled_elasticity_kernel,
                     dim=blocks * per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
                     block_dim=per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
@@ -4398,7 +4404,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     device=self.device,
                 )
             else:
-                wp.launch(
+                launch(
                     kernel=solve_elasticity,
                     dim=self.model.particle_color_groups[color].size,
                     inputs=[
@@ -4437,7 +4443,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 # Only this color changed. Publish its positions after the solve so all
                 # same-color neighbors still see the same inputs for this sweep.
                 group = model.particle_color_groups[color]
-                wp.launch(
+                launch(
                     apply_unconstrained_color,
                     dim=group.size,
                     inputs=[group, self.pos_prev_collision_detection, self.particle_displacements, state_in.particle_q],

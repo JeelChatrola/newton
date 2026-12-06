@@ -1550,6 +1550,7 @@ def _accumulate_bending(
                     edge_bending_properties[nei_edge_index, 0],
                     edge_bending_properties[nei_edge_index, 1],
                     dt,
+                    True,
                 )
 
                 f = f + f_edge

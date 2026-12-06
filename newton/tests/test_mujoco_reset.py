@@ -133,6 +133,35 @@ class TestMuJoCoReset(unittest.TestCase):
                 for buffer in buffers:
                     np.testing.assert_array_equal(buffer, expected)
 
+    def test_native_cpu_replaced_data_and_state_buffers(self):
+        """A native state edit and replacement Newton output are visible on the next step."""
+        import mujoco
+
+        with wp.ScopedDevice("cpu"):
+            model = _build_two_world_model(world_count=1)
+            with self.assertWarns(NewtonDeprecationWarning):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=True, update_data_interval=0)
+            state, other = model.state(), model.state()
+            control = model.control()
+            for _ in range(4):
+                solver.step(state, other, control, None, 1e-3)
+                state, other = other, state
+
+            old_output = other.joint_q
+            before = old_output.numpy().copy()
+            other.joint_q = wp.clone(old_output)
+            replacement = mujoco.MjData(solver.mj_model)
+            replacement.qpos[:] = solver.mj_data.qpos
+            replacement.qpos[-1] = 0.375
+            replacement.qvel[-1] = 0.25
+            solver.mj_data = replacement
+            solver.step(state, other, control, None, 1e-3)
+
+            np.testing.assert_array_equal(old_output.numpy(), before)
+            self.assertGreater(other.joint_q.numpy()[-1], 0.37)
+            self.assertEqual(other.joint_q.numpy()[-1], np.float32(replacement.qpos[-1]))
+            self.assertEqual(other.joint_qd.numpy()[-1], np.float32(replacement.qvel[-1]))
+
     def test_native_cpu_joint_reset_honors_world_mask(self):
         """Reset Newton and native MuJoCo coordinates only when world 0 is selected."""
         self.model = _build_two_world_model(world_count=1)

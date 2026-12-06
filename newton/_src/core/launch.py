@@ -6,6 +6,7 @@
 from struct import pack
 
 import warp as wp
+from warp._src.codegen import StructInstance
 
 
 def _argument_key(arg):
@@ -17,6 +18,9 @@ def _argument_key(arg):
         return float, pack("d", arg)
     if type(arg) in (wp.vec3, wp.quat):
         return type(arg), bytes(arg)
+    if isinstance(arg, StructInstance):
+        # Keep the struct alive with the command and repack after a field changes.
+        return type(arg), id(arg), arg, bytes(arg.__ctype__())
     # Interop objects and array subclasses can change their storage or layout.
     return NotImplemented
 

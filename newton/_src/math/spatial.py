@@ -226,16 +226,20 @@ def quat_between_axes(*axes: AxisType) -> wp.quat:
     Returns:
         The total rotation quaternion.
     """
-    q = wp.quat_identity()
+    if len(axes) < 2:
+        return wp.quat_identity()
+    q = None
     for i in range(len(axes) - 1):
         src = Axis.from_any(axes[i])
         dst = Axis.from_any(axes[i + 1])
-        if (src.value, dst.value) in __axis_rotations:
-            dq = __axis_rotations[(src.value, dst.value)]
-        else:
-            dq = wp.quat_between_vectors(src.to_vec3(), dst.to_vec3())
-            __axis_rotations[(src.value, dst.value)] = dq
-        q = dq * q
+        key = (src.value, dst.value)
+        pair = __axis_rotations.get(key)
+        if pair is None:
+            rotation = wp.quat_between_vectors(src.to_vec3(), dst.to_vec3())
+            pair = (rotation, rotation * wp.quat_identity())
+            __axis_rotations[key] = pair
+        # Preserve the initial composition and return a separately owned value.
+        q = wp.quat.from_buffer_copy(pair[1]) if i == 0 else pair[0] * q
     return q
 
 

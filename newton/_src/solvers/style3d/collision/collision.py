@@ -4,6 +4,7 @@
 import warp as wp
 
 from newton import Contacts, Model, State
+from newton._src.core.launch import LaunchCache
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
 from newton._src.solvers.style3d.collision.kernels import (
     eval_body_contact_kernel,
@@ -31,6 +32,7 @@ class Collision:
             model: The simulation model containing particle and geometry data.
         """
         self.model = model
+        self._hessian_launch = LaunchCache()
         self.radius = 3e-3  # Contact radius
         self.stiff_vf = 0.5  # Stiffness coefficient for vertex-face (VF) collision constraints
         self.stiff_ee = 0.1  # Stiffness coefficient for edge-edge (EE) collision constraints
@@ -240,7 +242,9 @@ class Collision:
 
     def hessian_multiply(self, x: wp.array[wp.vec3]):
         """Computes the Hessian-vector product for implicit integration."""
-        wp.launch(
+        device = self.model.device
+        launch = self._hessian_launch if device.is_cuda and not device.is_capturing else wp.launch
+        launch(
             hessian_multiply_kernel,
             dim=self.model.particle_count,
             inputs=[self.contact_hessian_diags, x],

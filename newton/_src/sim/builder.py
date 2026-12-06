@@ -35,6 +35,7 @@ from ..core.host_transform import (
     quat_multiply_rows,
     quat_rotate_rows,
     store_transform_rows,
+    transform_copy,
     transform_inverse,
     transform_inverse_rows,
     transform_multiply,
@@ -4698,7 +4699,9 @@ class ModelBuilder:
                     xforms = [None] * copy_count
                 else:
                     offsets = compute_world_offsets(copy_count, spacing, self.up_axis)
-                    xforms = [wp.transform(offset, wp.quat_identity()) for offset in offsets]
+                    placements = np.tile(_IDENTITY_TRANSFORM, (copy_count, 1))
+                    placements[:, :3] = offsets
+                    xforms = placements
             if label_prefixes is None:
                 label_prefixes = [None] * copy_count
 
@@ -4710,8 +4713,8 @@ class ModelBuilder:
                 self._merge_builder_copies(builder, worlds, xforms, label_prefixes, array_backed=True)
 
             if separate_worlds:
-                gravity = tuple(builder._gravity_as_vector())
-                self.world_gravity.extend(wp.vec3(*gravity) for _ in range(copy_count))
+                gravity = wp.vec3(*builder._gravity_as_vector())
+                self.world_gravity.extend(wp.vec3.from_buffer_copy(gravity) for _ in range(copy_count))
                 self.world_count += copy_count
             else:
                 self._adopt_builder_gravity(builder)
@@ -4778,7 +4781,7 @@ class ModelBuilder:
         self,
         builder: ModelBuilder,
         worlds: Sequence[int],
-        xforms: Sequence[Transform | None],
+        xforms: Sequence[Transform | None] | np.ndarray,
         label_prefixes: Sequence[str | None],
         array_backed: bool = False,
     ) -> None:
@@ -4791,24 +4794,22 @@ class ModelBuilder:
 
         worlds = np.asarray(worlds, dtype=np.int64)
 
-        def normalize_xform(xform: Transform | None) -> wp.transform | None:
-            if xform is None:
-                return None
-            xform = wp.transform(*xform)
-            # Identity behaves as None: it is excluded from moved_copies, which keeps copies
-            # bit-exact (identity transform_mul round-trips are not exact for free-root joint_q).
-            return None if np.array_equal(np.asarray(xform), _IDENTITY_TRANSFORM) else xform
-
-        xforms = [normalize_xform(xform) for xform in xforms]
-        # Copies with a non-identity transform, as copy indices and (N, 7) float32 rows.
-        moved_copies = np.asarray([i for i, xform in enumerate(xforms) if xform is not None], dtype=np.int64)
-        moved_xforms = pack_transforms([xform for xform in xforms if xform is not None])
-        # Moved copies whose rotation is not the identity; only these rotate velocities.
+        # Keep placements in the same float32 rows consumed by the batched transform
+        # helpers. Identity copies retain their exact original poses and velocities.
+        if isinstance(xforms, np.ndarray) and xforms.shape == (copy_count, 7) and xforms.dtype.kind == "f":
+            copy_xforms = xforms.astype(np.float32, copy=True)
+        else:
+            copy_xforms = np.tile(_IDENTITY_TRANSFORM, (copy_count, 1))
+            given = [i for i, xform in enumerate(xforms) if xform is not None]
+            if given:
+                copy_xforms[given] = pack_transforms([xforms[i] for i in given])
+        moved = np.any(copy_xforms != _IDENTITY_TRANSFORM, axis=1)
+        copy_xforms[~moved] = _IDENTITY_TRANSFORM
+        moved_copies = np.flatnonzero(moved)
+        moved_xforms = copy_xforms[moved_copies]
         rotated = ~np.all(moved_xforms[:, 3:] == _IDENTITY_ROTATION, axis=1)
         translations_only = not np.any(rotated)
-        offsets = np.asarray(
-            [np.zeros(3, dtype=np.float32) if xform is None else xform.p for xform in xforms], dtype=np.float32
-        )
+        offsets = copy_xforms[:, :3]
 
         def source_list(attr: str) -> list:
             values = getattr(builder, attr)
@@ -4855,33 +4856,33 @@ class ModelBuilder:
                     continue
                 prefix_values = getattr(self, attr)
                 source_values = getattr(builder, attr)
-                if len(prefix_values) == 0 and len(source_values) == 0:
+                prefix_count = len(prefix_values)
+                source_count = len(source_values)
+                if not prefix_count and not source_count:
                     continue
 
-                prefix = np.asarray(prefix_values)
-                source = np.asarray(source_values)
-                populated = [values for values in (prefix, source) if len(values) > 0]
                 scalar_dtype = getattr(warp_dtype, "_wp_scalar_type_", warp_dtype)
-                numpy_dtype = np.result_type(wp.dtype_to_numpy(scalar_dtype), *(values.dtype for values in populated))
-                shaped = source if len(source) > 0 else prefix
-                element_shape = shaped.shape[1:] if shaped.ndim > 1 else ()
-                existing = self._array_backed_attributes.get(attr)
-                if len(source_values) > 0:
+                dtypes = [wp.dtype_to_numpy(scalar_dtype)]
+                if prefix_count:
+                    prefix = np.asarray(prefix_values)
+                    dtypes.append(prefix.dtype)
+                    element_shape = prefix.shape[1:]
+                if source_count:
+                    source = np.asarray(source_values)
+                    dtypes.append(source.dtype)
+                    element_shape = source.shape[1:]
                     descriptor = _describe_array_backed_list(source_values[0])
-                elif existing is not None:
-                    descriptor = existing[1]
                 else:
-                    descriptor = _describe_array_backed_list(prefix_values[0])
-
-                prefix = np.asarray(prefix, dtype=numpy_dtype)
-                source = np.asarray(source, dtype=numpy_dtype)
-                prefix = prefix.reshape((-1, *element_shape))
-                source = source.reshape((-1, *element_shape))
-                values = np.empty((len(prefix) + copy_count * len(source), *element_shape), dtype=numpy_dtype)
-                values[: len(prefix)] = prefix
-                values[len(prefix) :].reshape((copy_count, len(source), *element_shape))[:] = source
+                    existing = self._array_backed_attributes.get(attr)
+                    descriptor = existing[1] if existing is not None else _describe_array_backed_list(prefix_values[0])
+                dtype = np.result_type(*dtypes)
+                values = np.empty((prefix_count + copy_count * source_count, *element_shape), dtype=dtype)
+                if prefix_count:
+                    values[:prefix_count] = prefix.reshape((prefix_count, *element_shape))
+                if source_count:
+                    values[prefix_count:].reshape((copy_count, source_count, *element_shape))[:] = source
                 self._set_array_backed_attribute(attr, values, descriptor)
-                array_starts[attr] = len(prefix)
+                array_starts[attr] = prefix_count
 
         muscle_point_base = array_starts.get("muscle_bodies", len(self.muscle_bodies))
         start_arrays["muscle_point"] = muscle_point_base + copy_range * len(builder.muscle_bodies)
@@ -4912,8 +4913,8 @@ class ModelBuilder:
                     if spec["kind"] == DeformableVisualMesh.Kind.BODY and np.any(parents < 0):
                         # World-fixed vertices need the same placement as static shapes.
                         local = np.array(spec["local_offsets"], dtype=np.float32, copy=True)
-                        if xforms[copy_index] is not None:
-                            xform = np.asarray(xforms[copy_index], dtype=np.float32)
+                        if moved[copy_index]:
+                            xform = copy_xforms[copy_index]
                             fixed = parents < 0
                             local[fixed] = quat_rotate_rows(xform[3:], local[fixed]) + xform[:3]
                         merged["local_offsets"] = local
@@ -5010,25 +5011,23 @@ class ModelBuilder:
             if world_guides.size == 0 or (not is_offset and translations_only):
                 continue
             source_vectors = np.asarray(getattr(builder, name), dtype=np.float32)[world_guides]
-            for world_index, xform in enumerate(xforms):
-                if xform is None:
-                    continue
+            for world_index, xform in zip(moved_copies.tolist(), moved_xforms, strict=True):
                 transformed = source_vectors.copy()
                 if not translations_only:
-                    rotate_vectors(xform.q, transformed)
+                    rotate_vectors(xform[3:], transformed)
                 if is_offset:
-                    transformed += np.asarray(xform.p, dtype=np.float32)
+                    transformed += xform[:3]
                 targets = start + world_index * counts["tendon_guide"] + world_guides
                 for target, vector in zip(targets, transformed.tolist(), strict=True):
                     values[target] = tuple(vector)
 
-        for body_start, shape_start in zip(body_starts, shape_starts, strict=True):
+        for body_start, shape_start in zip(body_starts.tolist(), shape_starts.tolist(), strict=True):
             for body, shapes in builder.body_shapes.items():
-                translated_shapes = [shape + int(shape_start) for shape in shapes]
+                translated_shapes = [shape + shape_start for shape in shapes]
                 if body == -1:
                     self.body_shapes[-1].extend(translated_shapes)
                 else:
-                    self.body_shapes[body + int(body_start)] = translated_shapes
+                    self.body_shapes[body + body_start] = translated_shapes
             # Copies share the variant sets by identity.
             for body, body_variants in builder._body_variants.items():
                 self._body_variants[body + int(body_start)] = body_variants.shifted(int(shape_start))
@@ -5099,11 +5098,9 @@ class ModelBuilder:
             elif len(values):
                 getattr(self, attr).extend(values.tolist())
 
-        for copy_index, joint_start in enumerate(joint_starts.tolist()):
-            body_start = int(body_starts[copy_index])
-            for joint, (parent, child) in enumerate(
-                zip(builder.joint_parent, builder.joint_child, strict=True), start=int(joint_start)
-            ):
+        joint_links = list(zip(builder.joint_parent, builder.joint_child, strict=True))
+        for body_start, joint_start in zip(body_starts.tolist(), joint_starts.tolist(), strict=True):
+            for joint, (parent, child) in enumerate(joint_links, start=joint_start):
                 new_parent = parent + body_start if parent != -1 else -1
                 new_child = child + body_start
                 self.joint_parents.setdefault(new_child, []).append((new_parent, joint))
@@ -5143,6 +5140,7 @@ class ModelBuilder:
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
 
+        has_label_prefix = any(label_prefixes)
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
                 continue
@@ -5181,6 +5179,9 @@ class ModelBuilder:
                     merged_groups.append(parts[0] if len(parts) == 1 else np.concatenate(parts))
                 setattr(self, attr, merged_groups)
             elif attr.endswith("_label"):
+                if not has_label_prefix:
+                    destination.extend(source * copy_count)
+                    continue
                 for label_prefix in label_prefixes:
                     if label_prefix:
                         rooted = label_prefix + "/"
@@ -7426,7 +7427,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
         if com is None:
             com = wp.vec3()
         else:
@@ -7778,11 +7779,11 @@ class ModelBuilder:
         if parent_xform is None:
             parent_xform = wp.transform()
         else:
-            parent_xform = wp.transform(*parent_xform)
+            parent_xform = transform_copy(parent_xform)
         if child_xform is None:
             child_xform = wp.transform()
         else:
-            child_xform = wp.transform(*child_xform)
+            child_xform = transform_copy(child_xform)
 
         # Validate that parent and child bodies belong to the current world
         if parent != -1:  # -1 means world/ground
@@ -10392,7 +10393,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
         if cfg is None:
             cfg = self.default_shape_cfg
         cfg.validate(shape_type=type)
@@ -10900,7 +10901,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
 
         scale = wp.vec3(radius, half_height, 0.0)
         return self.add_shape(
@@ -10961,7 +10962,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
 
         scale = wp.vec3(radius, half_height, barrel_radius)
         return self.add_shape(
@@ -11019,7 +11020,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
 
         scale = wp.vec3(radius, half_height, 0.0)
         return self.add_shape(

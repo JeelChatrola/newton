@@ -19,6 +19,8 @@ from ...sim.articulation import (
 )
 from ..semi_implicit.kernels_body import joint_force
 
+_DENSE_GEMM_LANES = 256
+
 
 @wp.func
 def spatial_inertia(m: float, I: wp.mat33):
@@ -1760,6 +1762,28 @@ def eval_rigid_mass(
 
 
 @wp.func
+def _dense_gemm_dot(
+    i: int,
+    j: int,
+    m: int,
+    n: int,
+    p: int,
+    transpose_A: bool,
+    transpose_B: bool,
+    A_start: int,
+    B_start: int,
+    A: wp.array[float],
+    B: wp.array[float],
+):
+    total = float(0.0)
+    for k in range(p):
+        a_i = k * m + i if transpose_A else i * p + k
+        b_j = j * p + k if transpose_B else k * n + j
+        total += A[A_start + a_i] * B[B_start + b_j]
+    return total
+
+
+@wp.func
 def dense_gemm(
     m: int,
     n: int,
@@ -1771,25 +1795,11 @@ def dense_gemm(
     C_start: int,
     A: wp.array[float],
     B: wp.array[float],
-    # outputs
     C: wp.array[float],
 ):
-    # multiply a `m x p` matrix A by a `p x n` matrix B to produce a `m x n` matrix C
     for i in range(m):
         for j in range(n):
-            sum = float(0.0)
-            for k in range(p):
-                if transpose_A:
-                    a_i = k * m + i
-                else:
-                    a_i = i * p + k
-                if transpose_B:
-                    b_j = j * p + k
-                else:
-                    b_j = k * n + j
-                sum += A[A_start + a_i] * B[B_start + b_j]
-
-            C[C_start + i * n + j] = sum
+            C[C_start + i * n + j] = _dense_gemm_dot(i, j, m, n, p, transpose_A, transpose_B, A_start, B_start, A, B)
 
 
 def _create_inertia_matrix_func(num_joints: int, num_dofs: int):
@@ -1856,9 +1866,7 @@ def eval_dense_gemm_batched(
     B: wp.array[float],
     C: wp.array[float],
 ):
-    # on the CPU each thread computes the whole matrix multiply
-    # on the GPU each block computes the multiply with one output per-thread
-    batch = wp.tid()  # /kNumThreadsPerBlock;
+    batch = wp.tid()
 
     dense_gemm(
         m[batch],
@@ -1873,6 +1881,39 @@ def eval_dense_gemm_batched(
         B,
         C,
     )
+
+
+@wp.kernel
+def eval_dense_gemm_parallel(
+    m: wp.array[int],
+    n: wp.array[int],
+    p: wp.array[int],
+    transpose_A: bool,
+    transpose_B: bool,
+    A_start: wp.array[int],
+    B_start: wp.array[int],
+    C_start: wp.array[int],
+    A: wp.array[float],
+    B: wp.array[float],
+    C: wp.array[float],
+):
+    # Each lane owns independent outputs. Each dot product retains its serial accumulation order.
+    batch, lane = wp.tid()
+    rows, cols, inner = m[batch], n[batch], p[batch]
+    for entry in range(lane, rows * cols, _DENSE_GEMM_LANES):
+        C[C_start[batch] + entry] = _dense_gemm_dot(
+            entry // cols,
+            entry % cols,
+            rows,
+            cols,
+            inner,
+            transpose_A,
+            transpose_B,
+            A_start[batch],
+            B_start[batch],
+            A,
+            B,
+        )
 
 
 @wp.func

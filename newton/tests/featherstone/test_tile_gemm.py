@@ -87,6 +87,33 @@ class TestFeatherstoneTileGemm(unittest.TestCase):
     pass
 
 
+def test_parallel_inertia_products(test, device):
+    """Each articulation must keep its own packed matrix offsets and dot-product order."""
+    model = _build_model(device)
+    control = model.control()
+
+    def advance(parallel):
+        solver = newton.solvers.SolverFeatherstone(model)
+        test.assertTrue(solver._parallel_gemm)
+        solver._parallel_gemm = parallel
+        a, b = model.state(requires_grad=False), model.state(requires_grad=False)
+        for _ in range(4):
+            solver.step(a, b, control, None, 1.0e-3)
+            a, b = b, a
+        return [matrix.numpy() for matrix in (solver.P, solver.H, a.body_q, a.body_qd)]
+
+    for actual, expected in zip(advance(True), advance(False), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+add_function_test(
+    TestFeatherstoneTileGemm,
+    "test_parallel_inertia_products",
+    test_parallel_inertia_products,
+    devices=[device for device in get_test_devices() if device.is_cuda],
+)
+
+
 add_function_test(
     TestFeatherstoneTileGemm,
     "test_tile_gemm_mixed_articulation_sizes",

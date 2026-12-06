@@ -121,6 +121,9 @@ class TestModelAttributeSpecs(unittest.TestCase):
         once = newton.Model.AttributeFrequency.ONCE
         assignment = newton.Model.AttributeAssignment
         model.reading = [4]
+        model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.MODEL)
+        self.assertFalse(hasattr(model.state(), "reading"))
+        self.assertFalse(hasattr(model.state(), "reading"))
         model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.STATE)
         self.assertIs(model.state().reading, model.reading)
 

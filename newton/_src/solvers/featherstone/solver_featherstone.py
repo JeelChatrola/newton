@@ -41,6 +41,7 @@ from .kernels import (
     create_inertia_matrix_kernel,
     eval_dense_cholesky_batched,
     eval_dense_gemm_batched,
+    eval_dense_gemm_parallel,
     eval_dense_solve_batched,
     eval_fk_with_velocity_conversion,
     eval_fk_with_velocity_conversion_from_joint_starts,
@@ -406,6 +407,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             joint_count = (articulation_end - articulation_start).astype(np.int64)
             dof_start = joint_qd_start[articulation_start]
             dof_count = joint_qd_start[articulation_end] - dof_start
+            # Larger scalar products would otherwise run on one lane per articulation.
+            self._parallel_gemm = model.device.is_cuda and np.max(6 * joint_count * dof_count, initial=0) >= 64
 
             # Store equally sized articulations contiguously so the tile kernels can view each size group as a
             # batched 3D array.
@@ -990,10 +993,16 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                     )
 
                         else:
+                            gemm, dim = eval_dense_gemm_batched, model.articulation_count
+                            if self._parallel_gemm and not requires_grad and device.runtime.tape is None:
+                                gemm, dim = (
+                                    eval_dense_gemm_parallel,
+                                    (model.articulation_count, kernels._DENSE_GEMM_LANES),
+                                )
                             # form P = M*J
                             launch(
-                                eval_dense_gemm_batched,
-                                dim=model.articulation_count,
+                                gemm,
+                                dim=dim,
                                 inputs=[
                                     self.articulation_M_rows,
                                     self.articulation_J_cols,
@@ -1014,8 +1023,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             # form H = J^T*P. The two products use the same kernel with different arguments.
                             product_launch = self._inertia_product_commands if cache_launches else wp.launch
                             product_launch(
-                                eval_dense_gemm_batched,
-                                dim=model.articulation_count,
+                                gemm,
+                                dim=dim,
                                 inputs=[
                                     self.articulation_J_cols,
                                     self.articulation_J_cols,

@@ -760,8 +760,9 @@ def apply_particle_deltas(
     v_out[tid] = v_new
 
 
-@wp.kernel
-def apply_body_deltas(
+@wp.func
+def _apply_body_delta_row(
+    tid: int,
     q_in: wp.array[wp.transform],
     qd_in: wp.array[wp.spatial_vector],
     body_com: wp.array[wp.vec3],
@@ -777,7 +778,6 @@ def apply_body_deltas(
     next_deltas: wp.array[wp.spatial_vector],
     next_inv_weights: wp.array[float],
 ):
-    tid = wp.tid()
     # Each thread consumes only its own row. Recycle its scratch in the same
     # launch for non-differentiable solves. The tape path keeps its inputs.
     delta = deltas[tid]
@@ -832,6 +832,93 @@ def apply_body_deltas(
     w1 = w0 + dw1
 
     qd_out[tid] = wp.spatial_vector(v1, w1)
+
+
+@wp.kernel
+def apply_body_deltas(
+    q_in: wp.array[wp.transform],
+    qd_in: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_I: wp.array[wp.mat33],
+    body_inv_m: wp.array[float],
+    body_inv_I: wp.array[wp.mat33],
+    deltas: wp.array[wp.spatial_vector],
+    constraint_inv_weights: wp.array[float],
+    dt: float,
+    # outputs
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+    next_deltas: wp.array[wp.spatial_vector],
+    next_inv_weights: wp.array[float],
+):
+    _apply_body_delta_row(
+        wp.tid(),
+        q_in,
+        qd_in,
+        body_com,
+        body_I,
+        body_inv_m,
+        body_inv_I,
+        deltas,
+        constraint_inv_weights,
+        dt,
+        q_out,
+        qd_out,
+        next_deltas,
+        next_inv_weights,
+    )
+
+
+@wp.kernel
+def apply_free_body_contact_deltas(
+    q_in: wp.array[wp.transform],
+    qd_in: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_I: wp.array[wp.mat33],
+    body_inv_m: wp.array[float],
+    body_inv_I: wp.array[wp.mat33],
+    deltas: wp.array[wp.spatial_vector],
+    constraint_inv_weights: wp.array[float],
+    dt: float,
+    # outputs
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+):
+    # Free joints add no positional impulses. The second application still
+    # normalizes orientation and writes the solver's other public state buffer.
+    tid = wp.tid()
+    _apply_body_delta_row(
+        tid,
+        q_in,
+        qd_in,
+        body_com,
+        body_I,
+        body_inv_m,
+        body_inv_I,
+        deltas,
+        constraint_inv_weights,
+        dt,
+        q_out,
+        qd_out,
+        deltas,
+        constraint_inv_weights,
+    )
+    _apply_body_delta_row(
+        tid,
+        q_out,
+        qd_out,
+        body_com,
+        body_I,
+        body_inv_m,
+        body_inv_I,
+        deltas,
+        constraint_inv_weights,
+        dt,
+        q_in,
+        qd_in,
+        deltas,
+        constraint_inv_weights,
+    )
 
 
 @wp.kernel

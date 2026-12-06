@@ -1960,6 +1960,7 @@ class Model:
         self.custom_frequency_label_attributes: dict[str, str] = {}
         """Attribute keys containing labels for custom-frequency rows."""
 
+        self._empty_assignments = {}
         self.attribute_specs: dict[str, Model.AttributeSpec] = dict(Model._CORE_ATTRIBUTE_SPECS)
         """Semantic metadata keyed by built-in or custom attribute name.
 
@@ -2138,10 +2139,27 @@ class Model:
         specs = self.attribute_specs
         overrides = self.attribute_assignment
         if assignment != Model.AttributeAssignment.MODEL:
+            previous = self._empty_assignments.get(assignment) if not include_names else None
+            if previous is not None:
+                old_specs, old_owners = previous
+                if (
+                    len(old_specs) == len(specs)
+                    and len(old_owners) == len(overrides)
+                    and all(map(operator.is_, old_specs, specs.values()))
+                    and all(map(operator.is_, old_owners, overrides.values()))
+                ):
+                    return
+                self._empty_assignments.pop(assignment, None)
             candidates = {name for name, spec in specs.items() if spec.assignment == assignment}
             candidates.update(name for name, owner in overrides.items() if owner == assignment)
             candidates.update(include_names)
             if not candidates:
+                # When no entry matches, keys and order cannot affect the result. Track
+                # the identities of immutable values so direct registry edits are visible.
+                if all(type(spec) is Model.AttributeSpec for spec in specs.values()) and all(
+                    type(owner) in (int, Model.AttributeAssignment) for owner in overrides.values()
+                ):
+                    self._empty_assignments[assignment] = tuple(specs.values()), tuple(overrides.values())
                 return
         else:
             candidates = specs.keys() | self.attribute_frequency.keys()

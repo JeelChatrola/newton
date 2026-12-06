@@ -437,7 +437,7 @@ def get_transform_matrix(prim: Usd.Prim, local: bool = True, xform_cache: UsdGeo
         `wp.transform_decompose` expectations.
     """
     mat = _get_xform_matrix(prim, local=local, xform_cache=xform_cache)
-    return wp.mat44(mat.T)
+    return wp.mat44.from_buffer_copy(np.ascontiguousarray(mat.T, dtype=np.float32))
 
 
 def get_transform(prim: Usd.Prim, local: bool = True, xform_cache: UsdGeom.XformCache | None = None) -> wp.transform:

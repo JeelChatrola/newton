@@ -93,8 +93,7 @@ def array_mul_kernel(
 
 
 # Forward-declare instances of the generic kernel to support graph capture on CUDA <12.3 drivers
-wp.overload(array_mul_kernel, {"a": wp.array[wp.float32]})
-wp.overload(array_mul_kernel, {"a": wp.array[wp.mat33]})
+_array_mul_kernels = {dtype: wp.overload(array_mul_kernel, {"a": wp.array[dtype]}) for dtype in (wp.float32, wp.mat33)}
 
 
 @wp.kernel
@@ -110,8 +109,9 @@ def ell_mat_vec_mul_kernel(
 
 
 # Forward-declare instances of the generic kernel to support graph capture on CUDA <12.3 drivers
-wp.overload(ell_mat_vec_mul_kernel, {"M_diag": wp.array[wp.float32]})
-wp.overload(ell_mat_vec_mul_kernel, {"M_diag": wp.array[wp.mat33]})
+_ell_kernels = {
+    dtype: wp.overload(ell_mat_vec_mul_kernel, {"M_diag": wp.array[dtype]}) for dtype in (wp.float32, wp.mat33)
+}
 
 
 @wp.kernel
@@ -130,8 +130,9 @@ def ell_mat_vec_mul_add_kernel(
 
 
 # Forward-declare instances of the generic kernel to support graph capture on CUDA <12.3 drivers
-wp.overload(ell_mat_vec_mul_add_kernel, {"M_diag": wp.array[wp.float32]})
-wp.overload(ell_mat_vec_mul_add_kernel, {"M_diag": wp.array[wp.mat33]})
+_ell_add_kernels = {
+    dtype: wp.overload(ell_mat_vec_mul_add_kernel, {"M_diag": wp.array[dtype]}) for dtype in (wp.float32, wp.mat33)
+}
 
 
 @wp.func
@@ -251,6 +252,31 @@ def step_cg_kernel(
     x[i] = x[i] + alpha * p[i]
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _cuda_advance_preconditioned(
+    iteration: int,
+    rTz: wp.array[float],
+    pTAp: wp.array[float],
+    p: wp.array[wp.vec3],
+    Ap: wp.array[wp.vec3],
+    inv_M: wp.array[Any],
+    x: wp.array[wp.vec3],
+    r: wp.array[wp.vec3],
+    z: wp.array[wp.vec3],
+):
+    i = wp.tid()
+    alpha = _cg_ratio(rTz[iteration], pTAp[iteration])
+    ri = r[i] - alpha * Ap[i]
+    r[i] = ri
+    x[i] = x[i] + alpha * p[i]
+    z[i] = inv_M[i] * ri
+
+
+_cuda_advance_kernels = {
+    dtype: wp.overload(_cuda_advance_preconditioned, {"inv_M": wp.array[dtype]}) for dtype in (wp.float32, wp.mat33)
+}
+
+
 @wp.kernel
 def generate_test_data_kernel(
     dim: int,
@@ -309,6 +335,77 @@ class PcgSolver:
         self.Ap = wp.array(shape=dim, dtype=wp.vec3, device=device)
         self.pTAp = wp.array(shape=maxIter, dtype=float, device=device)
         self.rTz = wp.array(shape=maxIter, dtype=float, device=device)
+
+        self._cuda_iterations = None
+        self._cuda_matrix_command = None
+
+    def _cuda_solve_iterations(self, matrix, diagonal, inv_M, x, iterations, additional_multiplier):
+        # Retain the exact native dot products and bind the other kernels to this solve's working arrays.
+        # Warp copies scalar arguments into commands, so each iteration has its own direction and update.
+        advance = _cuda_advance_kernels[inv_M.dtype]
+        key = (
+            update_cg_direction_kernel.module.load(self.device, 256),
+            advance.module.load(self.device, 256),
+            self.dim,
+            iterations,
+            inv_M,
+            x,
+            self.r,
+            self.z,
+            self.p,
+            self.Ap,
+            self.rTz,
+            self.pTAp,
+        )
+        if self._cuda_iterations is None or self._cuda_iterations[0] != key:
+
+            def bind(kernel, inputs, outputs):
+                return wp.launch(
+                    kernel, dim=self.dim, inputs=inputs, outputs=outputs, device=self.device, record_cmd=True
+                )
+
+            precondition = bind(_array_mul_kernels[inv_M.dtype], [inv_M, self.r], [self.z])
+            commands = []
+            for i in range(iterations):
+                direction = bind(update_cg_direction_kernel, [i, self.z, self.rTz, self.p], [self.p])
+                inputs = [i, self.rTz, self.pTAp, self.p, self.Ap]
+                if i + 1 == iterations:
+                    # Preserve the preconditioned residual from the final iteration.
+                    update = bind(step_cg_kernel, inputs, [x, self.r])
+                else:
+                    update = bind(advance, [*inputs, inv_M], [x, self.r, self.z])
+                commands.append((self.rTz[i : i + 1], direction, self.pTAp[i : i + 1], update))
+            self._cuda_iterations = key, precondition, commands
+
+        _, precondition, commands = self._cuda_iterations
+        precondition.launch()
+        for rz, direction, pap, update in commands:
+            wp.utils.array_inner(self.r, self.z, out=rz)
+            direction.launch()
+            product = additional_multiplier(self.p) if additional_multiplier is not None else None
+            self._apply_cuda_matrix(matrix, diagonal, product)
+            wp.utils.array_inner(self.p, self.Ap, out=pap)
+            update.launch()
+
+    def _apply_cuda_matrix(self, matrix, diagonal, additional):
+        # Warp packs ELL arrays inside a struct by value. Repack it when its backing storage changes.
+        kernel = (_ell_kernels if additional is None else _ell_add_kernels)[diagonal.dtype]
+        args = (matrix.num_nz, matrix.nz_ell, diagonal, self.p, additional, self.Ap)
+        if not all(type(a) is wp.array or a is None for a in args):
+            self.step5_update_Ap(matrix, diagonal, additional)
+            return
+        executable = kernel.module.load(self.device, 256)
+        key = (kernel, executable, self.dim, args)
+        previous = self._cuda_matrix_command
+        if previous is None or previous[0] != key:
+            inputs = [matrix, diagonal, self.p]
+            if additional is not None:
+                inputs.append(additional)
+            command = wp.launch(
+                kernel, dim=self.dim, inputs=inputs, outputs=[self.Ap], device=self.device, record_cmd=True
+            )
+            self._cuda_matrix_command = (key, command)
+        self._cuda_matrix_command[1].launch()
 
     def step1_update_r(
         self,
@@ -415,16 +512,26 @@ class PcgSolver:
 
         # Keep tape recording and externally captured solves on the individual differentiable kernels.
         device = wp.get_device(self.device)
-        if (
+        eager = (
             iterations > 0
             and self.dim > 0
-            and device.is_cpu
             and not device.is_capturing
             and device.runtime.tape is None
             and not wp.config.print_launches
+            and not wp.config.verify_cuda
             and wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.RELAXED
-            and not wp.config.print_launches
+        )
+        if (
+            eager
+            and device.is_cuda
+            and A_diag.dtype in _ell_kernels
+            and inv_M.dtype in _array_mul_kernels
+            and _cuda_advance_kernels[inv_M.dtype].module.options == step_cg_kernel.module.options
+            and all(type(a) is wp.array for a in (inv_M, x1, self.r, self.z, self.p, self.Ap, self.rTz, self.pTAp))
         ):
+            self._cuda_solve_iterations(A_non_diag, A_diag, inv_M, x1, iterations, additional_multiplier)
+            return
+        if eager and device.is_cpu:
             direction = wp.launch(
                 _cpu_direction_kernels.get(inv_M.dtype, _cpu_cg_direction),
                 dim=1,

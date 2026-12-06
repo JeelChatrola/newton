@@ -16,6 +16,7 @@ from newton._src.core.host_transform import (
     transform_assign,
     transform_assign_matrix,
     transform_assign_position_wxyz,
+    transform_copy,
     transform_from_array,
     transform_inverse,
     transform_inverse_rows,
@@ -50,6 +51,17 @@ class TestHostTransform(unittest.TestCase):
             wp.vec3(1.0, 2.0, 3.0),
             wp.quat_from_axis_angle(wp.normalize(wp.vec3(1.0, 2.0, 3.0)), 0.7),
         )
+
+    def test_transform_copy_preserves_source(self):
+        double_transform = wp.types.transformation(dtype=wp.float64)(*self.transform)
+        for value in (self.transform, (self.transform.p, self.transform.q), double_transform):
+            with self.subTest(value=type(value)):
+                expected = bytes(wp.transform(*value))
+                copied = transform_copy(value)
+                self.assertEqual(type(copied), wp.transform)
+                self.assertEqual(bytes(copied), expected)
+                copied[0] = 17.0
+                self.assertEqual(bytes(wp.transform(*value)), expected)
 
     def test_conversion_round_trip(self):
         """Round-trip Viser and matrix representations in place."""

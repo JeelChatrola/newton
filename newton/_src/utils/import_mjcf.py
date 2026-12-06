@@ -15,6 +15,7 @@ import numpy as np
 import warp as wp
 
 from ..core import quat_between_axes
+from ..core.host_transform import transform_copy, transform_inverse, transform_multiply
 from ..core.types import Axis, AxisType, Sequence, Transform, vec10
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Mesh, ShapeFlags, compute_inertia_shape
@@ -763,7 +764,7 @@ def parse_mjcf(
     if xform is None:
         xform = wp.transform_identity()
     else:
-        xform = wp.transform(*xform)
+        xform = transform_copy(xform)
 
     if path_resolver is None:
         path_resolver = _default_path_resolver
@@ -1467,7 +1468,7 @@ def parse_mjcf(
         ]
 
     axis_xform = wp.transform(wp.vec3(0.0), quat_between_axes(up_axis, builder.up_axis))
-    xform = xform * axis_xform
+    xform = transform_multiply(xform, axis_xform)
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
@@ -1518,7 +1519,7 @@ def parse_mjcf(
             )
             return wp.types.vector(len(default), wp.float32)(*([float(out[0])] * len(default)))
 
-        return wp.types.vector(length, wp.float32)(out)
+        return wp.types.vector(length, wp.float32).from_buffer_copy(out)
 
     autolimits = compiler_attribs.get("autolimits", "true").lower() == "true"
 
@@ -1626,7 +1627,7 @@ def parse_mjcf(
             zaxis = np.array(attrib["zaxis"].split(), dtype=float)
             zaxis /= np.linalg.norm(zaxis)
             return quat_from_zaxis(zaxis)
-        return wp.quat_identity()
+        return wp.quat(0.0, 0.0, 0.0, 1.0)
 
     def quat_from_zaxis(zaxis: np.ndarray) -> wp.quat:
         """Rotate local +Z onto the unit vector ``zaxis`` like MuJoCo's ``mjuu_z2quat``."""
@@ -1668,7 +1669,7 @@ def parse_mjcf(
         # Build the segment frame locally, then compose it with the parent frame so the parent's
         # rotation about the segment axis is kept (MuJoCo composes the frame after the segment).
         if incoming_xform is not None:
-            local_xform = incoming_xform * local_xform
+            local_xform = transform_multiply(incoming_xform, local_xform)
         return local_xform, half_length
 
     def parse_shapes(
@@ -1718,7 +1719,7 @@ def parse_mjcf(
             geom_rot = parse_orientation(geom_attrib)
             tf = wp.transform(geom_pos, geom_rot)
             if incoming_xform is not None:
-                tf = incoming_xform * tf
+                tf = transform_multiply(incoming_xform, tf)
 
             if "fromto" in geom_attrib and geom_type in {"box", "ellipsoid"}:
                 # MuJoCo spans the segment along local Z and uses size[0] for both cross-section axes.
@@ -2328,7 +2329,7 @@ def parse_mjcf(
                 site_pos = parse_vec(site_attrib, "pos", (0.0, 0.0, 0.0)) * scale
                 site_xform = wp.transform(site_pos, parse_orientation(site_attrib))
                 if incoming_xform is not None:
-                    site_xform = incoming_xform * site_xform
+                    site_xform = transform_multiply(incoming_xform, site_xform)
 
             site_size = wp.vec3(site_size)
 
@@ -2396,7 +2397,7 @@ def parse_mjcf(
             camera_pos = parse_vec(camera_attrib, "pos", (0.0, 0.0, 0.0)) * scale
             camera_xform = wp.transform(camera_pos, parse_orientation(camera_attrib))
             if incoming_xform is not None:
-                camera_xform = incoming_xform * camera_xform
+                camera_xform = transform_multiply(incoming_xform, camera_xform)
 
             # MuJoCo's resolution defaults to 1 1.
             resolution = (1, 1)
@@ -2785,13 +2786,16 @@ def parse_mjcf(
         if override_root_xform and is_mjcf_root:
             world_xform = parent_xform
         else:
-            world_xform = parent_xform * local_xform
+            world_xform = transform_multiply(parent_xform, local_xform)
 
         # For joint positioning, compute body position relative to the actual parent body
         if parent >= 0:
             # Look up parent body's world transform and compute relative position
             parent_body_xform = builder.body_q[parent]
-            relative_xform = wp.transform_inverse(parent_body_xform) * world_xform
+            if type(parent_body_xform) is wp.transform:
+                relative_xform = transform_multiply(transform_inverse(parent_body_xform), world_xform)
+            else:
+                relative_xform = wp.transform_inverse(parent_body_xform) * world_xform
             body_pos_for_joints = relative_xform.p
             body_ori_for_joints = relative_xform.q
         else:
