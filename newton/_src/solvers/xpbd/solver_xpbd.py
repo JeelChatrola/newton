@@ -29,6 +29,7 @@ from .kernels import (
     convert_joint_impulse_to_parent_f,
     copy_kinematic_body_state_kernel,
     gather_body_contact_deltas,
+    prepare_body_scratch,
     solve_body_contact_positions,
     solve_body_contact_positions_per_contact,
     solve_body_joints,
@@ -530,6 +531,14 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
             else None
         )
 
+        batch_body_scratch = (
+            model.device.is_cuda
+            and model.body_count > 0
+            and model.joint_count > 0
+            and not requires_grad
+            and model.device.runtime.tape is None
+            and model.body_count == state_in.body_f.size == state_out.body_qd.size
+        )
         particle_q = None
         particle_qd = None
         particle_deltas = None
@@ -566,7 +575,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         if contacts:
             if self.rigid_contact_con_weighting:
-                rigid_contact_inv_weight = wp.zeros(model.body_count, dtype=float, device=model.device)
+                allocate = wp.empty if batch_body_scratch else wp.zeros
+                rigid_contact_inv_weight = allocate(model.body_count, dtype=float, device=model.device)
             if self.enable_restitution and self._rigid_restitution_enabled and model.body_count:
                 restitution_contact_active = wp.zeros(contacts.rigid_contact_max, dtype=wp.int32, device=model.device)
                 # manifold hash table (one slot may host every contact, so
@@ -644,12 +654,24 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 body_q = state_out.body_q
                 body_qd = state_out.body_qd
 
-                body_deltas = wp.zeros_like(state_out.body_qd)
+                body_deltas = (
+                    wp.empty_like(state_out.body_qd) if batch_body_scratch else wp.zeros_like(state_out.body_qd)
+                )
 
                 body_f_tmp = state_in.body_f
                 if model.joint_count:
                     # Avoid accumulating joint_f into the persistent state body_f buffer.
-                    body_f_tmp = wp.clone(state_in.body_f)
+                    if batch_body_scratch:
+                        body_f_tmp = wp.empty_like(state_in.body_f)
+                        launch(
+                            kernel=prepare_body_scratch,
+                            dim=model.body_count,
+                            inputs=[state_in.body_f],
+                            outputs=[body_f_tmp, body_deltas, rigid_contact_inv_weight],
+                            device=model.device,
+                        )
+                    else:
+                        body_f_tmp = wp.clone(state_in.body_f)
                     # ``joint_impulse`` (may be ``None`` when ``body_parent_f``
                     # was not requested) accumulates both the joint_f wrench
                     # contribution recorded here and the constraint-correction

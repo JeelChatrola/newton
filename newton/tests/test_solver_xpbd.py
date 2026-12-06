@@ -17,7 +17,13 @@ import warp as wp
 import newton
 import newton.examples
 from newton._src.solvers.xpbd import kernels as xpbd_kernels
-from newton.tests.unittest_utils import MUJOCO_MODULES, add_function_test, get_test_devices, requires
+from newton.tests.unittest_utils import (
+    MUJOCO_MODULES,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+    requires,
+)
 
 
 def test_particle_particle_friction_uses_relative_velocity(test, device):
@@ -2782,6 +2788,52 @@ def test_free_body_contact_updates_both_state_buffers(test, device):
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_free_joint_parent_reaction_after_topology_update(test, device):
+    """Apply equal and opposite free-joint forces after a live parent change in eager and captured steps."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    for x in (0.0, 1.0):
+        builder.add_body(xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()), mass=1.0, inertia=wp.mat33(np.eye(3)))
+    model = builder.finalize(device=device)
+    control = model.control()
+    forces = np.zeros(model.joint_dof_count, dtype=np.float32)
+    forces[6] = 1.0
+    control.joint_f.assign(forces)
+    external = np.zeros((2, 6), dtype=np.float32)
+    external[:, 1] = 0.25
+    contacts = newton.CollisionPipeline(model).contacts()
+
+    def states():
+        src, dst = model.state(), model.state()
+        src.body_f.assign(external)
+        return src, dst
+
+    def step(solver, pair):
+        solver.step(*pair, control, contacts, 0.1)
+
+    # The reference solver sees the parent from construction onwards.
+    model.joint_parent.assign(np.array([-1, 0], dtype=np.int32))
+    ref = states()
+    step(newton.solvers.SolverXPBD(model), ref)
+    np.testing.assert_allclose(ref[1].body_qd.numpy()[:, 0], [-0.1, 0.1])
+    for captured in (False, True):
+        model.joint_parent.assign(np.array([-1, -1], dtype=np.int32))
+        solver = newton.solvers.SolverXPBD(model)
+        pair = states()
+        if captured:
+            step(solver, states())
+            with wp.ScopedCapture(device=device) as capture:
+                step(solver, pair)
+        model.joint_parent.assign(np.array([-1, 0], dtype=np.int32))
+        if captured:
+            wp.capture_launch(capture.graph)
+        else:
+            step(solver, pair)
+        for actual, expected in zip(pair, ref, strict=True):
+            for field in ("body_q", "body_qd", "body_f"):
+                np.testing.assert_array_equal(getattr(actual, field).numpy(), getattr(expected, field).numpy())
+        np.testing.assert_array_equal(pair[0].body_f.numpy(), external)
+
+
 class TestSolverXPBD(unittest.TestCase):
     def test_small_cpu_particle_grid_wraparound(self):
         """Match a large grid when interleaved contact clusters wrap onto the same buckets."""
@@ -3183,6 +3235,15 @@ add_function_test(
     "test_free_body_contact_updates_both_state_buffers",
     test_free_body_contact_updates_both_state_buffers,
     devices=devices,
+    check_output=False,
+)
+
+
+add_function_test(
+    TestSolverXPBD,
+    "test_free_joint_parent_reaction_after_topology_update",
+    test_free_joint_parent_reaction_after_topology_update,
+    devices=get_cuda_test_devices(),
     check_output=False,
 )
 

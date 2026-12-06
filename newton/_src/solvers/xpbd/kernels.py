@@ -901,6 +901,21 @@ def apply_body_delta_velocities(
 
 
 @wp.kernel
+def prepare_body_scratch(
+    body_f: wp.array[wp.spatial_vector],
+    force_out: wp.array[wp.spatial_vector],
+    deltas: wp.array[wp.spatial_vector],
+    contact_inv_weight: wp.array[float],
+):
+    """Copy external forces and clear the per-body projection accumulators."""
+    body = wp.tid()
+    force_out[body] = body_f[body]
+    deltas[body] = wp.spatial_vector()
+    if contact_inv_weight:
+        contact_inv_weight[body] = 0.0
+
+
+@wp.kernel
 def apply_joint_forces(
     body_q: wp.array[wp.transform],
     body_com: wp.array[wp.vec3],
