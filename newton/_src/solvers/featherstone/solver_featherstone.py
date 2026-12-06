@@ -29,6 +29,7 @@ from . import kernels
 from .kernels import (
     accumulate_free_distance_joint_f_to_body_force,
     apply_kinematic_armature,
+    assemble_inertia_rows,
     compute_body_parent_f,
     compute_com_transforms,
     compute_spatial_inertia,
@@ -938,35 +939,60 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     if self._mass_matrix_dirty or self._step % self.update_mass_matrix_interval == 0:
                         armature = self._effective_armature(state_aug)
 
-                        # build J
-                        launch(
-                            eval_rigid_jacobian,
-                            dim=model.articulation_count,
-                            inputs=[
-                                model.articulation_start,
-                                model.articulation_end,
-                                self.articulation_J_start,
-                                model.joint_ancestor,
-                                model.joint_qd_start,
-                                state_aug.joint_S_s,
-                            ],
-                            outputs=[state_aug.J],
-                            device=model.device,
-                        )
+                        if (
+                            self.use_tile_gemm
+                            and self._parallel_gemm
+                            and not requires_grad
+                            and device.runtime.tape is None
+                        ):
+                            # Independent Jacobian and mass rows feed the original tile product and factorization.
+                            launch(
+                                assemble_inertia_rows,
+                                dim=(model.articulation_count, kernels._INERTIA_ROW_LANES),
+                                block_dim=kernels._INERTIA_ROW_LANES,
+                                inputs=[
+                                    model.articulation_start,
+                                    model.articulation_end,
+                                    self.articulation_J_start,
+                                    self.articulation_M_start,
+                                    model.joint_ancestor,
+                                    model.joint_qd_start,
+                                    state_aug.joint_S_s,
+                                    state_aug.body_I_s,
+                                ],
+                                outputs=[state_aug.J, state_aug.M],
+                                device=device,
+                            )
+                        else:
+                            # build J
+                            launch(
+                                eval_rigid_jacobian,
+                                dim=model.articulation_count,
+                                inputs=[
+                                    model.articulation_start,
+                                    model.articulation_end,
+                                    self.articulation_J_start,
+                                    model.joint_ancestor,
+                                    model.joint_qd_start,
+                                    state_aug.joint_S_s,
+                                ],
+                                outputs=[state_aug.J],
+                                device=model.device,
+                            )
 
-                        # build M
-                        launch(
-                            eval_rigid_mass,
-                            dim=model.articulation_count,
-                            inputs=[
-                                model.articulation_start,
-                                model.articulation_end,
-                                self.articulation_M_start,
-                                state_aug.body_I_s,
-                            ],
-                            outputs=[state_aug.M],
-                            device=model.device,
-                        )
+                            # build M
+                            launch(
+                                eval_rigid_mass,
+                                dim=model.articulation_count,
+                                inputs=[
+                                    model.articulation_start,
+                                    model.articulation_end,
+                                    self.articulation_M_start,
+                                    state_aug.body_I_s,
+                                ],
+                                outputs=[state_aug.M],
+                                device=model.device,
+                            )
 
                         if self.use_tile_gemm:
                             for size, kernel in self._tile_kernels_by_size.items():
