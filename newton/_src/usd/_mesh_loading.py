@@ -994,7 +994,7 @@ def _cluster_split_groups(
         cos_thresh: Cosine of the clustering threshold angle.
 
     Returns:
-        Per new vertex, in group order and then cluster creation order: the original
+        Per new vertex, in provisional ID order: the original
         index of the corner that created it, its source vertex, the sum of its corner
         directions as float64 [3], and its UV (``None`` when ``grouped_uvs`` is ``None``).
     """
@@ -1010,35 +1010,34 @@ def _cluster_split_groups(
 
     # Batch groups by descending size; a batch's slots are its group count times its first size.
     by_size = np.argsort(-sizes, kind="stable")
-    cluster_count = np.zeros(group_count, dtype=np.int64)
-    corner_parts, cluster_parts = [], []
+    creation_parts, vertex_parts, sum_parts, uv_parts = [], [], [], []
     batch_start = 0
+    next_id = first_id
     while batch_start < group_count:
         batch_end = min(group_count, batch_start + max(1, _CLUSTER_CHUNK_SLOTS // int(sizes[by_size[batch_start]])))
         batch = by_size[batch_start:batch_end]
-        counts, corner_part, cluster_part = _cluster_group_batch(
-            group_begin[batch], sizes[batch], order, dirs, grouped_uvs, cos_thresh
+        batch_sizes = sizes[batch]
+        counts, (grouped_corner, local_cluster), clusters = _cluster_group_batch(
+            group_begin[batch], batch_sizes, order, dirs, grouped_uvs, cos_thresh
         )
-        cluster_count[batch] = counts
-        corner_parts.append((np.repeat(batch, sizes[batch]), *corner_part))
-        cluster_parts.append((np.repeat(batch, counts), *cluster_part))
+        # Provisional IDs need only be unique. The caller sorts them by creating
+        # corner after all groups have been processed.
+        offsets = next_id + np.cumsum(counts) - counts
+        provisional_of_corner[grouped_corner] = np.repeat(offsets, batch_sizes) + local_cluster
+        next_id += len(clusters[0])
+        creation_parts.append(clusters[0])
+        vertex_parts.append(np.repeat(group_vertices[split_groups[batch]], counts))
+        sum_parts.append(clusters[1])
+        if grouped_uvs is not None:
+            uv_parts.append(clusters[2])
         batch_start = batch_end
 
-    # Number clusters by group, then creation order, after the single-cluster groups.
-    first_cluster_id = first_id + np.concatenate(([0], np.cumsum(cluster_count)[:-1]))
-    for batch_group, grouped_corner, cluster_index in corner_parts:
-        provisional_of_corner[grouped_corner] = first_cluster_id[batch_group] + cluster_index
-
-    cluster_group = np.concatenate([part[0] for part in cluster_parts])
-    cluster_index = np.concatenate([part[1] for part in cluster_parts])
-    group_major = np.lexsort((cluster_index, cluster_group))
-    split_creation = np.concatenate([part[2] for part in cluster_parts])[group_major]
-    split_dir_sums = np.concatenate([part[3] for part in cluster_parts])[group_major]
-    split_uvs = None
-    if grouped_uvs is not None:
-        split_uvs = np.concatenate([part[4] for part in cluster_parts])[group_major]
-    split_vertices = np.repeat(group_vertices[split_groups], cluster_count)
-    return split_creation, split_vertices, split_dir_sums, split_uvs
+    return (
+        np.concatenate(creation_parts),
+        np.concatenate(vertex_parts),
+        np.concatenate(sum_parts),
+        np.concatenate(uv_parts) if grouped_uvs is not None else None,
+    )
 
 
 def _cluster_group_tail(
@@ -1116,7 +1115,7 @@ def _cluster_group_batch(
     Returns:
         The cluster count per group; per corner of the batch in group order, its grouped
         corner index and cluster index; and per cluster in group-major creation order,
-        its cluster index, creating corner, direction sum, and UV (when ``grouped_uvs``
+        its creating corner, direction sum, and UV (when ``grouped_uvs``
         is not ``None``).
     """
     group_count = len(sizes)
@@ -1220,8 +1219,7 @@ def _cluster_group_batch(
     grouped_corner = group_begin[corner_group] + (np.arange(len(cluster_of_corner)) - corner_offset[corner_group])
 
     valid = np.arange(capacity)[None, :] < cluster_count[:, None]
-    cluster_index = np.broadcast_to(np.arange(capacity), valid.shape)[valid]
-    clusters = (cluster_index, cluster_creator[valid], cluster_sums[valid])
+    clusters = (cluster_creator[valid], cluster_sums[valid])
     if cluster_uvs is not None:
         clusters = (*clusters, cluster_uvs[valid])
     return cluster_count, (grouped_corner, cluster_of_corner), clusters
