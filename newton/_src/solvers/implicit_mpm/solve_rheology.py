@@ -185,12 +185,16 @@ class ArraySquaredNorm:
         self.partial_sums_a.zero_()
         self.partial_sums_b.zero_()
 
+        # Without cooperative CPU blocks Warp gives each worker the whole
+        # tile. Launching extra lanes repeats that same reduction.
+        scalar_cpu_tiles = wp.get_device(device).is_cpu and not getattr(wp.config, "enable_cpu_blocks", False)
+        self.block_dim = 1 if scalar_cpu_tiles else self.tile_size
         self.sum_launch: wp.Launch = wp.launch(
             _tiled_sum_kernel,
-            dim=(num_blocks, self.tile_size),
+            dim=(num_blocks, self.block_dim),
             inputs=(self.partial_sums_a,),
             outputs=(self.partial_sums_b,),
-            block_dim=self.tile_size,
+            block_dim=self.block_dim,
             device=self.device,
             record_cmd=True,
         )
@@ -221,7 +225,7 @@ class ArraySquaredNorm:
 
             self.sum_launch.set_param_at_index(0, data[:, :array_length])
             self.sum_launch.set_param_at_index(1, partial_sums)
-            self.sum_launch.set_dim((num_blocks, self.tile_size))
+            self.sum_launch.set_dim((num_blocks, self.block_dim))
             self.sum_launch.launch()
 
             array_length = num_blocks
@@ -1592,6 +1596,20 @@ class _JacobiSolver(_RheologySolver):
             record_cmd=True,
         )
 
+        # Each Jacobi sweep uses the same stress and correction arrays. Retain
+        # FEM's differentiable axpy path when Warp is recording gradients.
+        self.add_stress_launch = None
+        if self.device.is_cpu and self.device.runtime.tape is None and not self.device.is_capturing:
+            stress = self.rheology.stress
+            kernel = wp.map(wp.add, stress, self.delta_stress, out=stress, return_kernel=True)
+            self.add_stress_launch = wp.launch(
+                kernel,
+                dim=self.size,
+                inputs=[stress, self.delta_stress],
+                outputs=[stress],
+                device=self.device,
+                record_cmd=True,
+            )
         self.solve_local_launches = {
             has_compliance: self._make_jacobi_solve_launch(has_compliance) for has_compliance in compliance_variants
         }
@@ -1646,7 +1664,10 @@ class _JacobiSolver(_RheologySolver):
         self.solve_local_launches[self.use_compliance].launch()
         # Add jacobi delta
         self.apply_stress_launch.launch()
-        array_axpy(x=self.delta_stress, y=self.rheology.stress, alpha=1.0, beta=1.0)
+        if self.add_stress_launch is None or self.device.runtime.tape is not None or self.device.is_capturing:
+            array_axpy(x=self.delta_stress, y=self.rheology.stress, alpha=1.0, beta=1.0)
+        else:
+            self.add_stress_launch.launch()
 
 
 _ITERATIVE_LINEAR_SOLVERS = {

@@ -624,7 +624,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         requires_grad = state_in.requires_grad
         step_in_place = state_in is state_out
         device = self.model.device
-        cache_launches = device.is_cpu and not device.is_capturing and not requires_grad and device.runtime.tape is None
+        cache_launches = not device.is_capturing and not requires_grad and device.runtime.tape is None
         # A simulation commonly alternates input/output states. Retain at most two sets of packed arguments.
         launch = self._step_commands[self._step % 2] if cache_launches else wp.launch
 

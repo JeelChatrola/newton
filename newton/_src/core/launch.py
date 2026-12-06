@@ -24,9 +24,14 @@ def _argument_key(arg):
 def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_dim=256, record_tape=True, tiled=False):
     """Return the last packed command. On CUDA, submit to the current stream."""
     device = wp.get_device(device)
-    if device.is_cpu and not wp.config.enable_cpu_blocks:
+    if device.is_cpu and not wp.config.enable_cpu_blocks and 0 < block_dim <= 1024:
         block_dim = 1
-    positive_dim = dim > 0 if isinstance(dim, int) else all(size > 0 for size in dim)
+    bounds = tuple(dim) if isinstance(dim, (list, tuple)) else dim
+    positive_dim = (
+        all(type(size) is int and size > 0 for size in bounds)
+        if isinstance(bounds, tuple)
+        else type(bounds) is int and bounds > 0
+    )
     key = None
     if (
         positive_dim
@@ -38,7 +43,7 @@ def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_di
         args = tuple(map(_argument_key, (*inputs, *outputs)))
         if NotImplemented not in args:
             executable = kernel.module.load(device, block_dim)
-            key = (kernel, executable, dim if isinstance(dim, int) else tuple(dim), block_dim, tiled, args)
+            key = (kernel, executable, bounds, block_dim, tiled, args)
             if previous is not None and previous[0] == key:
                 previous[1].launch()
                 return previous

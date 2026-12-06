@@ -891,6 +891,22 @@ def test_array_squared_norm_batches(test, device):
         norm.release()
 
 
+def test_array_squared_norm_unbatched_tiles(test, device):
+    """Preserve every value across tile boundaries when reducing sum and maximum."""
+    norm = ArraySquaredNorm(max_length=4099, device=device)
+    try:
+        for n in (1, 511, 512, 513, 4099):
+            with test.subTest(length=n):
+                values = np.arange(n, dtype=np.float32) % 17
+                peaks = (2 * values[::-1]).copy()
+                peaks[-1] = 1234.0
+                rows = wp.array(np.stack((values, peaks)), dtype=float, device=device)
+                result = norm.compute_squared_norm(rows).numpy()
+                np.testing.assert_array_equal(result, [[values.sum()], [1234.0]])
+    finally:
+        norm.release()
+
+
 def test_linear_solver_result_norms(test, device):
     """Verify linear solver result norms."""
     residual, atol = _linear_solver_result_norms(4.0, 2.0, use_graph=False)
@@ -3388,6 +3404,13 @@ add_function_test(
     TestImplicitMPM,
     "test_array_squared_norm_batches",
     test_array_squared_norm_batches,
+    devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM,
+    "test_array_squared_norm_unbatched_tiles",
+    test_array_squared_norm_unbatched_tiles,
     devices=basic_devices,
 )
 

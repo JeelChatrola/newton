@@ -1471,6 +1471,21 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
         device=path.device,
     )
     _prepare_sparse_inequality_pgs(path, problem)
+    if (
+        path.device.is_cpu
+        and not path.device.is_capturing
+        and path.device.runtime.tape is None
+        and not np.any(problem.data.nbc.numpy())
+        and not np.any(problem.data.nl.numpy())
+        and not np.any(problem.data.nc.numpy())
+    ):
+        # Capacity can include contacts in a currently separated scene. With no
+        # unilateral rows in any world the projected sweeps return immediately
+        # and every post-sweep bilateral solve has zero active dimension.
+        _solve_sparse_bilateral_block(path, problem)
+        state.bilateral_active_dim.zero_()
+        _finish_sparse_bilateral_alternation(path, problem)
+        return
     if state._sparse_coupling_allocated:
         _assemble_sparse_bilateral_coupling(path, problem, False)
     _solve_sparse_bilateral_block(path, problem)
@@ -1520,6 +1535,11 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
 
     path.set_bilateral_active_dim(problem, -1)
     _solve_sparse_bilateral_block(path, problem, active_dim=state.bilateral_active_dim)
+    _finish_sparse_bilateral_alternation(path, problem)
+
+
+def _finish_sparse_bilateral_alternation(path: SparseSCCPath, problem: DualProblem) -> None:
+    """Report the completed sweeps and recover physical velocities."""
     wp.launch(
         kernel=_set_scc_direct_status_iterations,
         dim=path.size.num_worlds,
