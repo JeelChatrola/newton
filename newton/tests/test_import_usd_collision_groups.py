@@ -4,6 +4,8 @@
 import unittest
 from unittest import mock
 
+import warp as wp
+
 import newton
 from newton.tests.unittest_utils import requires
 
@@ -69,6 +71,34 @@ class TestImportUsdCollisionGroups(unittest.TestCase):
         self._add_group(stage, "GroupB", (shapes["B"],))
 
         self._assert_filtered_pairs(stage, shapes, ())
+
+    def test_group_removed_by_shape_transformer(self):
+        """Read current filters if a shape transformer removes a parsed collision group."""
+        stage, shapes = self._make_stage(("A", "B", "C"))
+        self._add_group(stage, "GroupA", (shapes["A"],), inverted=True)
+        group_c = self._add_group(stage, "GroupC", (shapes["C"],))
+        self._add_group(stage, "GroupB", (shapes["B"],), filtered=(group_c,))
+
+        def remove_group(value, context):
+            if context["prim"] == shapes["A"].GetPrim():
+                stage.RemovePrim("/GroupA")
+            return 0.0
+
+        builder = newton.ModelBuilder()
+        builder.add_custom_attribute(
+            newton.ModelBuilder.CustomAttribute(
+                name="group_edit",
+                dtype=wp.float32,
+                frequency=newton.Model.AttributeFrequency.SHAPE,
+                usd_attribute_name="*",
+                usd_value_transformer=remove_group,
+            )
+        )
+        builder.add_usd(stage)
+
+        self.assertFalse(stage.GetPrimAtPath("/GroupA"))
+        pair = tuple(sorted(builder.shape_label.index(path) for path in ("/B", "/C")))
+        self.assertEqual(list(builder.shape_collision_filter_pairs), [pair])
 
     def test_ungrouped_import_skips_stage_group_table(self):
         """Skip stage-wide group work when imported colliding shapes have no memberships."""
