@@ -130,6 +130,18 @@ def aabb_vs_line_kernel(
     query_results[0, eid] = query_count
 
 
+@wp.func
+def _vertex_near_triangle(x: wp.vec3, a: wp.vec3, b: wp.vec3, c: wp.vec3, max_dist: float):
+    closest, _bary, _feature = triangle_closest_point(a, b, c, x)
+    return wp.length(closest - x) < max_dist
+
+
+@wp.func
+def _edges_near(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, max_dist: float):
+    st = wp.closest_point_edge_edge(a, b, c, d, wp.float32(1e-5))
+    return wp.length(wp.lerp(a, b, st[0]) - wp.lerp(c, d, st[1])) < max_dist
+
+
 @wp.kernel
 def triangle_vs_point_kernel(
     bvh_id: wp.uint64,
@@ -160,11 +172,7 @@ def triangle_vs_point_kernel(
         if ignore_self_hits and vertex_adjacent_to_triangle(vid, t1, t2, t3):
             continue
 
-        closest_p, _bary, _feature_type = triangle_closest_point(tri_pos[t1], tri_pos[t2], tri_pos[t3], x0)
-
-        dist = wp.length(closest_p - x0)
-
-        if dist < max_dist:
+        if _vertex_near_triangle(x0, tri_pos[t1], tri_pos[t2], tri_pos[t3], max_dist):
             query_results[query_count + 1, vid] = tri_index
             query_count += 1
 
@@ -209,15 +217,7 @@ def edge_vs_edge_kernel(
             continue
 
         x2, x3 = edge_pos[v2], edge_pos[v3]
-        edge_edge_parallel_epsilon = wp.float32(1e-5)
-        st = wp.closest_point_edge_edge(x0, x1, x2, x3, edge_edge_parallel_epsilon)
-        s = st[0]
-        t = st[1]
-        c1 = wp.lerp(x0, x1, s)
-        c2 = wp.lerp(x2, x3, t)
-        dist = wp.length(c1 - c2)
-
-        if dist < max_dist:
+        if _edges_near(x0, x1, x2, x3, max_dist):
             query_results[query_count + 1, eid] = edge_index
             query_count += 1
 

@@ -6,6 +6,7 @@ import warp as wp
 from newton import Contacts, Model, State
 from newton._src.core.launch import LaunchCache
 from newton._src.solvers.style3d.collision.bvh import BvhEdge, BvhTri
+from newton._src.solvers.style3d.collision.bvh.cpu_queries import BufferedQueries
 from newton._src.solvers.style3d.collision.kernels import (
     eval_body_contact_kernel,
     handle_edge_edge_contacts_kernel,
@@ -33,6 +34,7 @@ class Collision:
         """
         self.model = model
         self._hessian_launch = LaunchCache()
+        self._buffered_queries = None
         self.radius = 3e-3  # Contact radius
         self.stiff_vf = 0.5  # Stiffness coefficient for vertex-face (VF) collision constraints
         self.stiff_ee = 0.1  # Stiffness coefficient for edge-edge (EE) collision constraints
@@ -86,6 +88,23 @@ class Collision:
 
         self.refit_bvh(particle_q)
 
+        device = self.model.device
+        if (
+            device.is_cpu
+            and not device.is_capturing
+            and device.runtime.tape is None
+            and not particle_q.requires_grad
+            and not wp.config.enable_cpu_blocks
+            and self.stiff_vf > 0
+            and self.stiff_ee > 0
+            and self.stiff_ef > 0
+            and 256 <= self.model.particle_count
+            and max(self.model.tri_count, self.model.particle_count + 2 * self.model.edge_count) <= 131072
+        ):
+            if self._buffered_queries is None:
+                self._buffered_queries = BufferedQueries(self)
+            if self._buffered_queries.apply(self, particle_q):
+                return
         # Vertex-face collision candidates
         if self.stiff_vf > 0.0:
             self.tri_bvh.triangle_vs_point(
@@ -184,6 +203,13 @@ class Collision:
             )
 
         if self.stiff_ef > 0:
+            candidate_faces = self.broad_phase_ef
+            if (
+                self._buffered_queries is not None
+                and not self.model.device.is_capturing
+                and self.model.device.runtime.tape is None
+            ):
+                candidate_faces = self._buffered_queries.untangling_candidates(self)
             wp.launch(
                 solve_untangling_kernel,
                 dim=self.model.edge_indices.shape[0],
@@ -193,7 +219,7 @@ class Collision:
                     state_in.particle_q,
                     self.model.tri_indices,
                     self.model.edge_indices,
-                    self.broad_phase_ef,
+                    candidate_faces,
                     particle_stiff,
                 ],
                 outputs=[particle_forces, self.contact_hessian_diags],

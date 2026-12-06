@@ -175,6 +175,90 @@ def _cpu_cg_direction(
             p[i] = z[i] + beta * p[i]
 
 
+@wp.func
+def _cpu_ell_packet_product(
+    counts: wp.array[int],
+    entries: wp.array2d[NonZeroEntry],
+    diagonal: wp.array[Any],
+    extra: wp.array[wp.vec3],
+    p: wp.array[wp.vec3],
+    Ap: wp.array[wp.vec3],
+    pTAp: wp.array[float],
+    iteration: int,
+) -> bool:
+    return False
+
+
+@wp.func_native(
+    """
+    int n = p.shape[0];
+    if (counts.strides[0] != sizeof(int) || entries.shape[1] != n ||
+        entries.strides[0] != n * sizeof(*entries.data) || entries.strides[1] != sizeof(*entries.data) ||
+        diagonal.strides[0] != sizeof(float) || p.strides[0] != sizeof(wp::vec3) ||
+        Ap.strides[0] != sizeof(wp::vec3) || (extra.data && extra.strides[0] != sizeof(wp::vec3)))
+        return false;
+
+    // Packet lanes read other rows of p. Keep serial store order if Ap overlaps an input.
+    const wp::uint64 begin = reinterpret_cast<wp::uint64>(Ap.data);
+    const wp::uint64 end = begin + n * sizeof(wp::vec3);
+    auto overlaps = [begin, end](const void* ptr, size_t bytes) {
+        const wp::uint64 addr = reinterpret_cast<wp::uint64>(ptr);
+        return ptr && addr < end && begin < addr + bytes;
+    };
+    if (overlaps(p.data, n * sizeof(wp::vec3)) || overlaps(extra.data, n * sizeof(wp::vec3)) ||
+        overlaps(diagonal.data, n * sizeof(float)) || overlaps(counts.data, n * sizeof(int)) ||
+        overlaps(entries.data, entries.shape[0] * entries.strides[0]))
+        return false;
+
+    float dot = 0.0f;
+    constexpr int width = 4;
+    for (int i = 0; i < n; i += width) {
+        wp::vec3 sums[width] = {};
+        const int live = wp::min(width, n - i);
+        int common = counts.data[i];
+        for (int lane = 1; lane < live; ++lane)
+            common = wp::min(common, counts.data[i + lane]);
+        common = wp::max(0, common);
+
+        // Adjacent ELL rows share contiguous coefficient loads in each slot.
+        for (int k = 0; k < common; ++k) {
+            for (int lane = 0; lane < live; ++lane) {
+                const auto& entry = entries.data[k * n + i + lane];
+                sums[lane] = wp::add(sums[lane], wp::mul(p.data[entry.column_index], entry.value));
+            }
+        }
+        for (int lane = 0; lane < live; ++lane) {
+            const int row = i + lane;
+            for (int k = common; k < counts.data[row]; ++k) {
+                const auto& entry = entries.data[k * n + row];
+                sums[lane] = wp::add(sums[lane], wp::mul(p.data[entry.column_index], entry.value));
+            }
+            const auto pi = p.data[row];
+            auto product = wp::mul(diagonal.data[row], pi);
+            if (extra.data)
+                product = wp::add(product, extra.data[row]);
+            product = wp::add(product, sums[lane]);
+            Ap.data[row] = product;
+            for (int axis = 0; axis < 3; ++axis)
+                dot = wp::add(dot, wp::mul(pi[axis], product[axis]));
+        }
+    }
+    wp::index(pTAp, iteration) = dot;
+    return true;
+    """
+)
+def _cpu_ell_packet_product(
+    counts: wp.array[int],
+    entries: wp.array2d[NonZeroEntry],
+    diagonal: wp.array[float],
+    extra: wp.array[wp.vec3],
+    p: wp.array[wp.vec3],
+    Ap: wp.array[wp.vec3],
+    pTAp: wp.array[float],
+    iteration: int,
+) -> bool: ...
+
+
 @wp.kernel(module="unique", enable_backward=False)
 def _cpu_cg_step(
     iteration: int,
@@ -187,18 +271,25 @@ def _cpu_cg_step(
     pTAp: wp.array[float],
     x: wp.array[wp.vec3],
     r: wp.array[wp.vec3],
+    use_packets: bool,
 ):
-    pap = float(0.0)
-    for i in range(p.shape[0]):
-        pi = p[i]
-        product = diagonal[i] * pi
-        if additional_Ap:
-            product += additional_Ap[i]
-        product += ell_mat_vec_mul(matrix.num_nz, matrix.nz_ell, p, i)
-        Ap[i] = product
-        pap = _accumulate_inner(pap, pi, product)
-    pTAp[iteration] = pap
-    alpha = _cg_ratio(rTz[iteration], pap)
+    used_packet = bool(False)
+    if use_packets:
+        used_packet = _cpu_ell_packet_product(
+            matrix.num_nz, matrix.nz_ell, diagonal, additional_Ap, p, Ap, pTAp, iteration
+        )
+    if not used_packet:
+        pap = float(0.0)
+        for i in range(p.shape[0]):
+            pi = p[i]
+            product = diagonal[i] * pi
+            if additional_Ap:
+                product += additional_Ap[i]
+            product += ell_mat_vec_mul(matrix.num_nz, matrix.nz_ell, p, i)
+            Ap[i] = product
+            pap = _accumulate_inner(pap, pi, product)
+        pTAp[iteration] = pap
+    alpha = _cg_ratio(rTz[iteration], pTAp[iteration])
     for i in range(p.shape[0]):
         r[i] = r[i] - alpha * Ap[i]
         x[i] = x[i] + alpha * p[i]
@@ -539,10 +630,16 @@ class PcgSolver:
                 device=device,
                 record_cmd=True,
             )
+            packet_options = _cpu_step_kernels[wp.float32].module.options
+            use_packets = (
+                not wp.config.verify_fp
+                and (packet_options["mode"] or wp.config.mode) == "release"
+                and not packet_options["fast_math"]
+            )
             advance = wp.launch(
                 _cpu_step_kernels.get(A_diag.dtype, _cpu_cg_step),
                 dim=1,
-                inputs=[0, A_non_diag, A_diag, None, self.p, self.Ap, self.rTz, self.pTAp, x1, self.r],
+                inputs=[0, A_non_diag, A_diag, None, self.p, self.Ap, self.rTz, self.pTAp, x1, self.r, use_packets],
                 device=device,
                 record_cmd=True,
             )

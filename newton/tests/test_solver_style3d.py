@@ -278,6 +278,58 @@ def test_pcg_reads_current_hessian_products(test, device):
 
 
 class TestSolverStyle3D(unittest.TestCase):
+    def test_cpu_buffered_self_contact_candidates(self):
+        """Match ordered, capacity-limited BVH results after motion and a tree rebuild."""
+        with wp.ScopedDevice("cpu"):
+            builder = newton.ModelBuilder()
+            newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+            newton.solvers.style3d.add_cloth_grid(
+                builder,
+                pos=(0, 0, 0),
+                rot=wp.quat_identity(),
+                vel=(0, 0, 0),
+                dim_x=15,
+                dim_y=16,
+                cell_x=0.05,
+                cell_y=0.05,
+                mass=0.03,
+            )
+            model = builder.finalize()
+            positions = wp.clone(model.particle_q)
+            cloth = newton.solvers.SolverStyle3D(model).collision
+            edges, faces = model.edge_indices, model.tri_indices
+            cloth.broad_phase_ef = wp.empty((4, len(edges)), dtype=int)
+            expected = [wp.empty_like(a) for a in (cloth.broad_phase_vf, cloth.broad_phase_ee, cloth.broad_phase_ef)]
+            points = positions.numpy().copy()
+            folded = points[:, 0] > 0.375
+            points[folded, 0] = 0.75 - points[folded, 0] + 0.001
+            points[folded, 2] += 0.002
+            for frame in range(3):
+                if frame == 2:
+                    cloth.rebuild_bvh(positions)
+                    points[folded, 0] += 0.05
+                points[:, 1] += 0.0001
+                positions.assign(points)
+                cloth.frame_begin(positions, model.particle_qd, 0.001)
+                if frame == 0:
+                    cached = cloth._buffered_queries.reference
+                    self.assertIsNotNone(cached)
+                elif frame == 1:
+                    self.assertIs(cloth._buffered_queries.reference, cached)
+                r = cloth.radius
+                cloth.tri_bvh.triangle_vs_point(positions, positions, faces, expected[0], True, 3 * r, r)
+                cloth.edge_bvh.edge_vs_edge(positions, edges, positions, edges, expected[1], True, 3 * r, r)
+                cloth.tri_bvh.aabb_vs_aabb(
+                    cloth.edge_bvh.lower_bounds, cloth.edge_bvh.upper_bounds, expected[2], r, False
+                )
+                for actual, oracle in zip(
+                    (cloth.broad_phase_vf, cloth.broad_phase_ee, cloth.broad_phase_ef), expected, strict=True
+                ):
+                    a, b = actual.numpy(), oracle.numpy()
+                    defined = np.arange(a.shape[0])[:, None] <= b[0]
+                    np.testing.assert_array_equal(a[defined], b[defined])
+                self.assertEqual(int(expected[2].numpy()[0].max()), 3)
+
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
         self.assertEqual(_compute_max_neighbors(0, [], []), 0)
