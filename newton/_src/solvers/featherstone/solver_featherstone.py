@@ -4,6 +4,7 @@
 import numpy as np
 import warp as wp
 
+from ...core.launch import LaunchCache
 from ...core.types import override
 from ...sim import BodyFlags, Contacts, Control, JointType, Model, ModelFlags, State
 from ...sim.joint_mimic import eval_joint_mimic, has_supported_joint_mimics
@@ -244,6 +245,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         self.use_tile_gemm = use_tile_gemm
         self.fuse_cholesky = fuse_cholesky
 
+        self._inertia_product_commands = LaunchCache()
+        self._step_commands = (LaunchCache(), LaunchCache())
         self._step = 0
         self._mass_matrix_dirty = False
         # state (or the solver itself) whose system matrices the solve reads;
@@ -620,6 +623,10 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         self._require_unreduced_contacts(contacts)
         requires_grad = state_in.requires_grad
         step_in_place = state_in is state_out
+        device = self.model.device
+        cache_launches = device.is_cpu and not device.is_capturing and not requires_grad and device.runtime.tape is None
+        # A simulation commonly alternates input/output states. Retain at most two sets of packed arguments.
+        launch = self._step_commands[self._step % 2] if cache_launches else wp.launch
 
         # optionally create dynamical auxiliary variables
         if requires_grad:
@@ -643,7 +650,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         with wp.ScopedTimer("simulate", False):
             if model.joint_count:
                 if self._has_joint_mimics:
-                    wp.launch(
+                    launch(
                         kernel=eval_joint_mimic,
                         dim=model.joint_count,
                         inputs=[
@@ -659,7 +666,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 # Keep articulated body poses current before any body/world-frame
                 # force accumulation. Generalized-coordinate callers should not
                 # need an explicit pre-step eval_fk() for FREE/DISTANCE wrenches.
-                wp.launch(
+                launch(
                     eval_rigid_fk,
                     dim=model.articulation_count,
                     inputs=[
@@ -703,7 +710,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 body_f = state_aug.body_f_ext
                 wp.copy(body_f, state_in.body_f)
                 if model.joint_count:
-                    wp.launch(
+                    launch(
                         accumulate_free_distance_joint_f_to_body_force,
                         dim=model.joint_count,
                         inputs=[
@@ -745,7 +752,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             # articulations
 
             if model.joint_count:
-                wp.launch(
+                launch(
                     convert_free_distance_joint_qd_public_to_internal,
                     dim=model.joint_count,
                     inputs=[
@@ -762,7 +769,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     device=model.device,
                 )
 
-                wp.launch(
+                launch(
                     convert_free_distance_joint_f_public_to_internal,
                     dim=model.joint_count,
                     inputs=[
@@ -781,7 +788,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 # use ``body_solve_origin``; public state twists and wrenches keep their COM/world contract.
                 state_aug.body_f_s.zero_()
 
-                wp.launch(
+                launch(
                     eval_rigid_id,
                     dim=model.articulation_count,
                     inputs=[
@@ -838,7 +845,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 )
 
                 if self.has_kinematic_bodies and body_f is not None:
-                    wp.launch(
+                    launch(
                         zero_kinematic_body_forces,
                         dim=model.body_count,
                         inputs=[model.body_flags],
@@ -857,7 +864,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 if model.articulation_count:
                     # evaluate joint torques
                     state_aug.body_ft_s.zero_()
-                    wp.launch(
+                    launch(
                         eval_rigid_tau,
                         dim=model.articulation_count,
                         inputs=[
@@ -902,7 +909,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     # joint wrench per body in world frame at COM) from the
                     # RNEA backward-pass spatial forces.
                     if body_parent_f is not None:
-                        wp.launch(
+                        launch(
                             compute_body_parent_f,
                             dim=model.body_count,
                             inputs=[
@@ -926,7 +933,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         armature = self._effective_armature(state_aug)
 
                         # build J
-                        wp.launch(
+                        launch(
                             eval_rigid_jacobian,
                             dim=model.articulation_count,
                             inputs=[
@@ -942,7 +949,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         )
 
                         # build M
-                        wp.launch(
+                        launch(
                             eval_rigid_mass,
                             dim=model.articulation_count,
                             inputs=[
@@ -984,7 +991,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
 
                         else:
                             # form P = M*J
-                            wp.launch(
+                            launch(
                                 eval_dense_gemm_batched,
                                 dim=model.articulation_count,
                                 inputs=[
@@ -1004,8 +1011,9 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                 device=model.device,
                             )
 
-                            # form H = J^T*P
-                            wp.launch(
+                            # form H = J^T*P. The two products use the same kernel with different arguments.
+                            product_launch = self._inertia_product_commands if cache_launches else wp.launch
+                            product_launch(
                                 eval_dense_gemm_batched,
                                 dim=model.articulation_count,
                                 inputs=[
@@ -1030,7 +1038,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             solve_H = state_aug.H
                             solve_armature = armature
                             if self._has_joint_mimics:
-                                wp.launch(
+                                launch(
                                     reduce_mimic_inertia,
                                     dim=model.joint_dof_count,
                                     inputs=[
@@ -1053,7 +1061,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                 solve_armature = self.joint_armature_zero
 
                             # compute decomposition
-                            wp.launch(
+                            launch(
                                 eval_dense_cholesky_batched,
                                 dim=model.articulation_count,
                                 inputs=[
@@ -1091,7 +1099,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     if self._has_joint_mimics:
                         solve_H = self._mass_scratch_holder.H_mimic
                         solve_armature = self.joint_armature_zero
-                        wp.launch(
+                        launch(
                             reduce_mimic_forces,
                             dim=model.joint_dof_count,
                             inputs=[
@@ -1108,7 +1116,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         )
                         solve_tau = state_aug.joint_tau_mimic
 
-                    wp.launch(
+                    launch(
                         eval_dense_solve_batched,
                         dim=model.articulation_count,
                         inputs=[
@@ -1129,7 +1137,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     )
 
                     if self.has_kinematic_joints:
-                        wp.launch(
+                        launch(
                             zero_kinematic_joint_qdd,
                             dim=model.joint_count,
                             inputs=[model.joint_child, model.body_flags, model.joint_qd_start],
@@ -1138,7 +1146,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         )
 
                     if self._has_joint_mimics:
-                        wp.launch(
+                        launch(
                             expand_mimic_accelerations,
                             dim=model.joint_count,
                             inputs=[
@@ -1157,7 +1165,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             # integrate bodies
 
             if model.joint_count:
-                wp.launch(
+                launch(
                     kernel=integrate_generalized_joints,
                     dim=model.joint_count,
                     inputs=[
@@ -1179,7 +1187,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                 )
 
                 if self.has_kinematic_joints:
-                    wp.launch(
+                    launch(
                         copy_kinematic_joint_state,
                         dim=model.joint_count,
                         inputs=[
@@ -1195,7 +1203,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     )
 
                 if self._has_joint_mimics:
-                    wp.launch(
+                    launch(
                         kernel=eval_joint_mimic,
                         dim=model.joint_count,
                         inputs=[
@@ -1216,10 +1224,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                     state_out.joint_q,
                     state_aug.joint_qd_internal_out,
                     state_out,
+                    launch=launch,
                 )
 
                 if self.descendant_free_distance_joint_indices is not None:
-                    wp.launch(
+                    launch(
                         correct_free_distance_body_pose_from_world_twist,
                         dim=len(self.descendant_free_distance_joint_indices),
                         inputs=[
@@ -1231,10 +1240,11 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             state_out.body_q,
                             dt,
                         ],
+                        outputs=[],
                         device=model.device,
                     )
 
-                    wp.launch(
+                    launch(
                         reconstruct_free_distance_joint_q_from_body_pose,
                         dim=len(self.descendant_free_distance_joint_indices),
                         inputs=[
@@ -1259,7 +1269,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         state_out,
                     )
 
-                wp.launch(
+                launch(
                     convert_free_distance_joint_qd_internal_to_public,
                     dim=model.joint_count,
                     inputs=[

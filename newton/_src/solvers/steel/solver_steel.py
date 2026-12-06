@@ -1219,6 +1219,7 @@ def _mfgs_block_shared_bytes(
     pair_cache: bool = False,
     torsion_links: bool = False,
     stream_mf_lambda: bool = False,
+    cache_single_body_normals: bool = False,
 ) -> int:
     """Return the static shared memory [B] one matrix-free Gauss-Seidel kernel block allocates, at most.
 
@@ -1234,6 +1235,9 @@ def _mfgs_block_shared_bytes(
             total += _align_4(max_constraints) + _align_4(2 * max_constraints)
     if torsion_links:
         total += torque_links_shared_bytes(max_constraints)
+    if cache_single_body_normals:
+        # Two six-float response vectors and a packed int4 descriptor per row.
+        total += 64 * free_body_constraint_max
     return total
 
 
@@ -6886,6 +6890,30 @@ class SolverSteel(SolverBase, CouplingInterface):
                     *mfgs_shape, **mfgs_metadata, **mfgs_residency, torsion_links=self._mfgs_torsion_links
                 )
             )
+            # Long contact runs can repay the extra shared loads. In sparse scenes
+            # and large batches retain the smaller sweep kernel and its occupancy.
+            self._mfgs_cache_single_body_normals = (
+                self._max_world_dofs == 6
+                and mf_rows <= 256
+                and self._articulation_constraint_max <= 32
+                and model.shape_count >= 4 * self._world_count
+                and self._mfgs_pair_cache
+                and not self._local_internal_fast_path
+                and not row_phases
+                and not self._free_rigid_angular_rows
+                and not self._contact_compliance
+                and not self._nesterov_momentum
+                and not self._contact_torsion_enabled
+                and not self._mfgs_stream_mf_lambda
+            )
+            if self._mfgs_cache_single_body_normals:
+                block_bytes = _mfgs_block_shared_bytes(
+                    *mfgs_dims, **mfgs_metadata, pair_cache=True, cache_single_body_normals=True
+                )
+                self._mfgs_cache_single_body_normals = (
+                    block_bytes <= _STATIC_SHARED_MEMORY_BYTES
+                    and self._world_count <= mfgs_residency["sm_count"] * (mfgs_shape[-1] // block_bytes)
+                )
             self._pgs_solve_mf_gs_kernel_for_phase = functools.partial(
                 _get_pgs_solve_mf_gs_kernel,
                 self._articulation_constraint_max,
@@ -6908,6 +6936,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 stream_mf_lambda=self._mfgs_stream_mf_lambda,
                 torsion_links=self._mfgs_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
+                cache_single_body_normals=self._mfgs_cache_single_body_normals,
             )
             self._mf_gs_row_phases = row_phases
             # Per-world sweep history of nesterov_momentum; a (1, 1) stand-in when it is off.
@@ -15932,6 +15961,7 @@ def _get_pgs_solve_mf_gs_kernel(
     stream_mf_lambda: bool = False,
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
+    cache_single_body_normals: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -15986,6 +16016,7 @@ def _get_pgs_solve_mf_gs_kernel(
         row_phase: With ``row_phases``, compile this row phase in and ignore the launch argument.
         pair_cache: Set up each dense friction pair's 2x2 operator once per launch, and with streamed metadata keep a
             compact shared copy of the row types and parents.
+        cache_single_body_normals: Cache six-coordinate response rows for consecutive single-endpoint contact normals.
         stream_mf_lambda: Keep the free-body impulses in global memory instead of shared memory; the results
             are the same.
         torsion_links: Find the contact torsion rows and their members through shared row lists built once
@@ -16492,6 +16523,86 @@ def _get_pgs_solve_mf_gs_kernel(
         if nesterov_momentum
         else ""
     )
+    normal_declarations = ""
+    normal_sweep = ""
+    if cache_single_body_normals:
+        normal_declarations = f"""
+    // Share read-only row descriptors across repeated sweeps. The capacity
+    // guards above bound this cache to 16 KiB per block.
+    __shared__ float j_normal[{M_MF}][6], y_normal[{M_MF}][6];
+    __shared__ int4 normal_meta[{M_MF}];
+    for (int r = lane; r < m_mf; r += 32)
+        normal_meta[r] = reinterpret_cast<const int4*>(mf_meta.data)[off_mf + r];
+    __syncwarp();
+    for (int x = lane; x < (mf_main_end > 12 ? mf_main_end * 6 : 0); x += 32) {{
+        const bool endpoint_a = (normal_meta[x / 6].x >> 16) == 0;
+        j_normal[x / 6][x % 6] = (endpoint_a ? mf_J_a.data : mf_J_b.data)[mf6_base + x];
+        y_normal[x / 6][x % 6] = (endpoint_a ? mf_MiJt_a.data : mf_MiJt_b.data)[mf6_base + x];
+    }}
+    __syncwarp();
+"""
+        normal_sweep = f"""
+            // Sweep consecutive contact normals in row order, keeping their six
+            // response coordinates in registers until a different row intervenes.
+            if (mf_main_end > 12 && (pre_meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_CONTACT)}) {{
+                const int bits = pre_meta.x;
+                const bool a = (bits >> 16) == 0;
+                const bool b = ((bits << 16) >> 16) == 0;
+                if (a != b) {{
+                    // The two endpoint Jacobians occupy lanes 0..5 and 6..11.
+                    // Folding one active endpoint into eight lanes preserves the
+                    // original butterfly addition order for both placements.
+                    const int k = a ? lane % 8 : (lane + 2) % 8;
+                    float velocity = (k < 6) ? s_v[k] : 0.0f;
+                    int r = i;
+                    do {{
+                        const int4 desc = normal_meta[r];
+                        const float inv = __int_as_float(desc.y);
+                        if (!(inv <= 0.0f)) {{
+                            const float sum = (k < 6) ? j_normal[r][k] * velocity : 0.0f;
+                            float jv = sum;
+                            jv += __shfl_xor_sync(MASK, jv, 4, 8);
+                            jv += __shfl_xor_sync(MASK, jv, 2, 8);
+                            jv += __shfl_xor_sync(MASK, jv, 1, 8);
+                            const float residual = jv + __int_as_float(desc.z);
+                            // Only lane zero owns this row's impulse. Broadcast its old value
+                            // before that lane writes the result.
+                            const float old = __shfl_sync(MASK, lane == 0 ? s_lam_mf[r] : 0.0f, 0);
+                            const float w = regularize ? mf_row_w.data[off_mf + r] : 1.0f;
+                            const float delta = -residual * inv * w - (1.0f - w) * old;
+                            float next = old + omega * delta;
+                            if (next < 0.0f) next = 0.0f;
+                            const float change = next - old;
+                            if (lane == 0) s_lam_mf[r] = next;
+                            if (change != 0.0f) {{
+                                iteration_changed = 1;
+                                if (k < 6) velocity += y_normal[r][k] * change;
+                            }}
+                        }}
+                        ++r;
+                    }} while (r < mf_main_end && normal_meta[r].x == bits
+                        && (normal_meta[r].w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_CONTACT)});
+                    if (lane < 8 && k < 6) s_v[k] = velocity;
+                    __syncwarp();
+                    next_i = r;
+                    if (r < mf_main_end) {{
+                        pre_meta = normal_meta[r];
+                        const int nr = mf6_base + r * 6;
+                        if (lane < 6) {{
+                            pre_Ja = mf_J_a.data[nr + lane];
+                            pre_MiJta = mf_MiJt_a.data[nr + lane];
+                        }}
+                        if (lane >= 6 && lane < 12) {{
+                            pre_Jb = mf_J_b.data[nr + lane - 6];
+                            pre_MiJtb = mf_MiJt_b.data[nr + lane - 6];
+                        }}
+                    }}
+                    continue;
+                }}
+            }}"""
+        mf_friction_radius = mf_friction_radius.replace(
+            "mf_meta.data[off_meta + mf_par * 4 + 3]", "normal_meta[mf_par].w"
+        ).replace("mf_meta.data[off_meta + patch_row * 4 + 3]", "normal_meta[patch_row].w")
     snippet = f"""
 #if defined(__CUDA_ARCH__)
     const unsigned MASK = 0xFFFFFFFF;
@@ -16521,7 +16632,7 @@ def _get_pgs_solve_mf_gs_kernel(
     int jy_world_base = world * {M_D} * {D};
     int mf6_base = world * {M_MF} * 6;
 
-    __shared__ float s_v[{D}];
+{normal_declarations}    __shared__ float s_v[{D}];
     __shared__ float s_lam_dense[{M_D}];
     __shared__ float s_rhs_dense[{M_D}];
     __shared__ float s_diag_dense[{M_D}];
@@ -16626,7 +16737,7 @@ def _get_pgs_solve_mf_gs_kernel(
                 pre_MiJtb = mf_MiJt_b.data[mf6_base + lane - 6];
             }}
         }}
-        for (int i = 0, next_i = 0; i < mf_main_end; i = next_i) {{
+        for (int i = 0, next_i = 0; i < mf_main_end; i = next_i) {{{normal_sweep}
             int4 meta = pre_meta;
             float cur_Ja = pre_Ja;
             float cur_Jb = pre_Jb;
@@ -17000,6 +17111,8 @@ def _get_pgs_solve_mf_gs_kernel(
         torsion_links,
         nesterov_momentum,
     ) + ("_stream" if stream_mf_lambda else "")
+    if cache_single_body_normals:
+        name += "_single_body_normals"
     pgs_solve_mf_gs.__name__ = name
     pgs_solve_mf_gs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pgs_solve_mf_gs)

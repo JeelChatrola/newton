@@ -1,32 +1,50 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 The Newton Developers
 # SPDX-License-Identifier: Apache-2.0
 
-"""Reuse argument packing for repeated CUDA kernel launches."""
+"""Reuse argument packing for repeated Warp kernel launches."""
+
+from struct import pack
 
 import warp as wp
 
 
-def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_dim=256, record_tape=True):
-    """Return the last packed CUDA command. Always submit to the current stream."""
+def _argument_key(arg):
+    if type(arg) is wp.array or arg is None or type(arg) is int:
+        return arg
+    if isinstance(arg, int):
+        return type(arg), int(arg)
+    if type(arg) is float:
+        return float, pack("d", arg)
+    if type(arg) in (wp.vec3, wp.quat):
+        return type(arg), bytes(arg)
+    # Interop objects and array subclasses can change their storage or layout.
+    return NotImplemented
+
+
+def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_dim=256, record_tape=True, tiled=False):
+    """Return the last packed command. On CUDA, submit to the current stream."""
     device = wp.get_device(device)
+    if device.is_cpu and not wp.config.enable_cpu_blocks:
+        block_dim = 1
+    positive_dim = dim > 0 if isinstance(dim, int) else all(size > 0 for size in dim)
     key = None
     if (
-        device.is_cuda
-        and dim > 0
+        positive_dim
         and device.runtime.tape is None
         and not wp.config.print_launches
         and not wp.config.verify_cuda
         and wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.RELAXED
-        # Interop objects and array subclasses can expose a new pointer or layout on each call.
-        and all(arg is None or type(arg) is wp.array or isinstance(arg, int) for arg in (*inputs, *outputs))
     ):
-        executable = kernel.module.load(device, block_dim)
-        key = (kernel, executable, dim, block_dim, inputs, outputs)
-        if previous is not None and previous[0] == key:
-            previous[1].launch()
-            return previous
+        args = tuple(map(_argument_key, (*inputs, *outputs)))
+        if NotImplemented not in args:
+            executable = kernel.module.load(device, block_dim)
+            key = (kernel, executable, dim if isinstance(dim, int) else tuple(dim), block_dim, tiled, args)
+            if previous is not None and previous[0] == key:
+                previous[1].launch()
+                return previous
 
-    command = wp.launch(
+    launch = wp.launch_tiled if tiled else wp.launch
+    command = launch(
         kernel,
         dim=dim,
         inputs=inputs,
@@ -40,3 +58,22 @@ def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_di
         command.launch()
         return key, command
     return None
+
+
+class LaunchCache:
+    """Keep one packed command per kernel used by a solver or objective."""
+
+    def __init__(self):
+        self._commands = {}
+
+    def __call__(self, kernel, *, dim, inputs, outputs=(), device, block_dim=256, tiled=False):
+        self._commands[kernel] = launch_cached(
+            self._commands.get(kernel),
+            kernel,
+            dim=dim,
+            inputs=inputs,
+            outputs=outputs,
+            device=device,
+            block_dim=block_dim,
+            tiled=tiled,
+        )

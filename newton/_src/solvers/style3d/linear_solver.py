@@ -134,6 +134,84 @@ wp.overload(ell_mat_vec_mul_add_kernel, {"M_diag": wp.array[wp.float32]})
 wp.overload(ell_mat_vec_mul_add_kernel, {"M_diag": wp.array[wp.mat33]})
 
 
+@wp.func
+def _cg_ratio(num: float, denom: float):
+    if wp.abs(denom) > 1.0e-30 and not wp.isnan(denom) and not wp.isnan(num):
+        return num / denom
+    return float(0.0)
+
+
+@wp.func
+def _accumulate_inner(value: float, a: wp.vec3, b: wp.vec3):
+    # Match the component order of Warp's CPU array_inner reduction.
+    for axis in range(3):
+        value += a[axis] * b[axis]
+    return value
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _cpu_cg_direction(
+    iteration: int,
+    inv_M: wp.array[Any],
+    r: wp.array[wp.vec3],
+    z: wp.array[wp.vec3],
+    rTz: wp.array[float],
+    p: wp.array[wp.vec3],
+):
+    rz = float(0.0)
+    for i in range(r.shape[0]):
+        ri = r[i]
+        zi = inv_M[i] * ri
+        z[i] = zi
+        rz = _accumulate_inner(rz, ri, zi)
+    rTz[iteration] = rz
+    if iteration == 0:
+        for i in range(r.shape[0]):
+            p[i] = z[i]
+    else:
+        beta = _cg_ratio(rz, rTz[iteration - 1])
+        for i in range(r.shape[0]):
+            p[i] = z[i] + beta * p[i]
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def _cpu_cg_step(
+    iteration: int,
+    matrix: SparseMatrixELL,
+    diagonal: wp.array[Any],
+    additional_Ap: wp.array[wp.vec3],
+    p: wp.array[wp.vec3],
+    Ap: wp.array[wp.vec3],
+    rTz: wp.array[float],
+    pTAp: wp.array[float],
+    x: wp.array[wp.vec3],
+    r: wp.array[wp.vec3],
+):
+    pap = float(0.0)
+    for i in range(p.shape[0]):
+        pi = p[i]
+        product = diagonal[i] * pi
+        if additional_Ap:
+            product += additional_Ap[i]
+        product += ell_mat_vec_mul(matrix.num_nz, matrix.nz_ell, p, i)
+        Ap[i] = product
+        pap = _accumulate_inner(pap, pi, product)
+    pTAp[iteration] = pap
+    alpha = _cg_ratio(rTz[iteration], pap)
+    for i in range(p.shape[0]):
+        r[i] = r[i] - alpha * Ap[i]
+        x[i] = x[i] + alpha * p[i]
+
+
+# Resolve common diagonal types once outside the iteration loop.
+_cpu_direction_kernels = {
+    dtype: wp.overload(_cpu_cg_direction, {"inv_M": wp.array[dtype]}) for dtype in (wp.float32, wp.mat33)
+}
+_cpu_step_kernels = {
+    dtype: wp.overload(_cpu_cg_step, {"diagonal": wp.array[dtype]}) for dtype in (wp.float32, wp.mat33)
+}
+
+
 @wp.kernel
 def update_cg_direction_kernel(
     iter: int,
@@ -149,9 +227,7 @@ def update_cg_direction_kernel(
     if iter > 0:
         num = rTz[iter]
         denom = rTz[iter - 1]
-        beta = wp.float32(0.0)
-        if (wp.abs(denom) > 1.0e-30) and (not wp.isnan(denom)) and (not wp.isnan(num)):
-            beta = num / denom
+        beta = _cg_ratio(num, denom)
         new_p += beta * p_prev[i]
     p[i] = new_p
 
@@ -170,9 +246,7 @@ def step_cg_kernel(
     i = wp.tid()
     num = rTz[iter]
     denom = pTAp[iter]
-    alpha = wp.float32(0.0)
-    if (wp.abs(denom) > 1.0e-30) and (not wp.isnan(denom)) and (not wp.isnan(num)):
-        alpha = num / denom
+    alpha = _cg_ratio(num, denom)
     r[i] = r[i] - alpha * Ap[i]
     x[i] = x[i] + alpha * p[i]
 
@@ -338,6 +412,43 @@ class PcgSolver:
         else:
             additional_Ax = additional_multiplier(x0) if x0 is not None else None
             self.step1_update_r(A_non_diag, A_diag, b, x0, additional_Ax)
+
+        # Keep tape recording and externally captured solves on the individual differentiable kernels.
+        device = wp.get_device(self.device)
+        if (
+            iterations > 0
+            and self.dim > 0
+            and device.is_cpu
+            and not device.is_capturing
+            and device.runtime.tape is None
+            and not wp.config.print_launches
+            and wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.RELAXED
+            and not wp.config.print_launches
+        ):
+            direction = wp.launch(
+                _cpu_direction_kernels.get(inv_M.dtype, _cpu_cg_direction),
+                dim=1,
+                inputs=[0, inv_M, self.r, self.z, self.rTz, self.p],
+                device=device,
+                record_cmd=True,
+            )
+            advance = wp.launch(
+                _cpu_step_kernels.get(A_diag.dtype, _cpu_cg_step),
+                dim=1,
+                inputs=[0, A_non_diag, A_diag, None, self.p, self.Ap, self.rTz, self.pTAp, x1, self.r],
+                device=device,
+                record_cmd=True,
+            )
+            for iteration in range(iterations):
+                direction.set_param_by_name("iteration", iteration)
+                direction.launch()
+                if additional_multiplier is not None:
+                    # The callback may return new storage or replace the sparse matrix backing arrays.
+                    advance.set_param_by_name("additional_Ap", additional_multiplier(self.p))
+                    advance.set_param_by_name("matrix", A_non_diag)
+                advance.set_param_by_name("iteration", iteration)
+                advance.launch()
+            return
 
         for iter in range(iterations):
             self.step2_update_z(inv_M)

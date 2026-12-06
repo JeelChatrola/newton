@@ -10,6 +10,7 @@ from typing import Literal
 import numpy as np
 import warp as wp
 
+from ..core.launch import launch_cached
 from ..sim import Contacts, Model, State
 from ..sim.contacts import contact_surface_point
 from ..solvers.solver import SolverBase
@@ -435,6 +436,8 @@ class SensorContact:
             raise ValueError("At most one of `counterpart_bodies` and `counterpart_shapes` may be specified.")
 
         self.device = model.device
+        self._transform_command = None
+        self._force_command = None
         self.verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG
 
         if sensing_bodies is not None:
@@ -639,7 +642,8 @@ class SensorContact:
         # update sensing transforms
         n = len(self._sensing_indices)
         if n > 0 and state is not None and state.body_q is not None:
-            wp.launch(
+            self._transform_command = launch_cached(
+                self._transform_command,
                 compute_sensing_transforms_kernel,
                 dim=n,
                 inputs=[
@@ -669,8 +673,11 @@ class SensorContact:
         update_contact_positions = self.position_matrix is not None and state is not None and state.body_q is not None
         contact_count = contacts.rigid_contact_max
         if self.device.is_cpu and not self.device.is_capturing:
-            contact_count = min(contact_count, int(contacts.rigid_contact_count.numpy()[0]))
-        wp.launch(
+            counts = contacts.rigid_contact_count
+            active = counts.cptr()[0] if counts.device.is_cpu and counts.is_contiguous else int(counts.numpy()[0])
+            contact_count = min(contact_count, active)
+        self._force_command = launch_cached(
+            self._force_command,
             accumulate_contact_forces_kernel,
             dim=contact_count,
             inputs=[

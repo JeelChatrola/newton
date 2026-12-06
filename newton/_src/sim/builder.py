@@ -77,6 +77,7 @@ from ..geometry.inertia import (
     _INERTIA_ABS_FLOOR,
     _INERTIA_REL_TOL,
     _inverse_inertia,
+    _transform_inertia_host,
     _validate_hollow_thickness,
     compute_body_inverses_kernel,
     validate_and_correct_inertia_kernel,
@@ -14500,9 +14501,8 @@ class ModelBuilder:
             com_offset = new_com - self.body_com[i]
             shape_offset = new_com - p
 
-            new_inertia = transform_inertia(
-                self.body_mass[i], self.body_inertia[i], com_offset, wp.quat_identity()
-            ) + transform_inertia(m, inertia, shape_offset, q)
+            new_inertia = _transform_inertia_host(self.body_mass[i], self.body_inertia[i], com_offset, None)
+            new_inertia += _transform_inertia_host(m, inertia, shape_offset, q)
 
         self.body_mass[i] = new_mass
         self.body_inertia[i] = new_inertia

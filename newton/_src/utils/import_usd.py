@@ -944,7 +944,14 @@ def parse_usd(
     visuals = _UsdVisuals(stage)
 
     def _xform_to_mat44(xform: wp.transform) -> wp.mat44:
-        return wp.transform_compose(xform.p, xform.q, wp.vec3(1.0))
+        # All import frames here are rigid. Fill the float32 matrix directly to
+        # keep the host path from dispatching a scaled transform composition.
+        matrix = wp.mat44()
+        values = np.asarray(matrix).reshape(4, 4)
+        values[:3, :3] = np.asarray(wp.quat_to_matrix(xform.q)).reshape(3, 3)
+        values[:3, 3] = xform.p
+        values[3, 3] = 1.0
+        return matrix
 
     def _has_api_schema(prim: Usd.Prim, schema_name: str) -> bool:
         return bool(prim and prim.IsValid() and usd.has_applied_api_schema(prim, schema_name))
@@ -1084,15 +1091,13 @@ def parse_usd(
     bodies_with_visual_shapes: set[int] = set()
     body_site_frame_cache = {}
 
-    def _get_prim_world_mat(prim, articulation_root_xform, incoming_world_xform):
+    def _get_prim_world_mat(prim, articulation_root_xform, apply_incoming):
         prim_world_mat = usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
         if articulation_root_xform is not None:
             rebase_mat = _xform_to_mat44(wp.transform_inverse(articulation_root_xform))
             prim_world_mat = rebase_mat @ prim_world_mat
-        if incoming_world_xform is not None:
-            # Apply the incoming world transform in model space (static shapes or when using body_xform).
-            incoming_mat = _xform_to_mat44(incoming_world_xform)
-            prim_world_mat = incoming_mat @ prim_world_mat
+        if apply_incoming:
+            prim_world_mat = incoming_world_mat @ prim_world_mat
         return prim_world_mat
 
     def _load_visual_shape_children(
@@ -1176,7 +1181,7 @@ def parse_usd(
         prim_world_mat = _get_prim_world_mat(
             prim,
             articulation_root_xform,
-            incoming_world_xform if (parent_body_id == -1 or body_xform is not None) else None,
+            parent_body_id == -1 or body_xform is not None,
         )
         if body_xform is not None:
             # Use the body transform used by the builder to avoid USD/physics pose mismatches.
@@ -1694,12 +1699,13 @@ def parse_usd(
             raise ValueError(f"{scene_path}: transformed gravity must contain only finite SI values.")
         resolved_mpm_gravity = gravity
 
+    incoming_world_mat = _xform_to_mat44(incoming_world_xform)
     path_particle_map, particle_scene_prim = import_particles(
         builder,
         root_prim,
         ignore_paths=ignore_paths,
         xform_cache=xform_cache,
-        incoming_world_mat=_xform_to_mat44(incoming_world_xform),
+        incoming_world_mat=incoming_world_mat,
         linear_unit=linear_unit,
         mass_unit=mass_unit,
         scene_preflight=_preflight_mpm_scene,

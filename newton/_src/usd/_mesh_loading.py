@@ -581,8 +581,6 @@ def get_mesh(
                 )
             normals_fv = normals  # (C,3)
 
-            V = len(points)
-            accum = np.zeros((V, 3), dtype=np.float64)
             if face_varying_normal_conversion == "vertex_splitting":
                 C = len(indices)
                 Nfv = np.asarray(normals_fv, dtype=np.float64)
@@ -630,26 +628,39 @@ def get_mesh(
                 # dropping/duplicating UVs.
                 did_split_vertices = True
             elif face_varying_normal_conversion == "vertex_averaging":
-                # basic averaging
-                for c, v in enumerate(indices):
-                    accum[v] += normals_fv[c]
+                accum = np.zeros((len(points), 3), dtype=np.float64)
+                np.add.at(accum, indices, normals_fv)
                 # normalize
                 lengths = np.linalg.norm(accum, axis=1, keepdims=True)
                 lengths[lengths < 1e-20] = 1.0
                 # vertex normals
                 normals = (accum / lengths).astype(np.float32)
             elif face_varying_normal_conversion == "angle_weighted":
-                # area- or corner-angle weighting
+                accum = np.zeros((len(points), 3), dtype=np.float64)
+                counts_array = np.asarray(counts, dtype=np.int64)
+                # Process equal-sized faces together. Adjacent runs preserve the authored
+                # corner order when multiple triangles contribute to the same vertex.
                 offset = 0
-                for nverts in counts:
-                    face_idx = indices[offset : offset + nverts]
-                    face_pos = points[face_idx]  # (n,3)
-                    # compute per-corner angles at each vertex in the face (omitted here for brevity)
-                    weights = corner_angles(face_pos)  # (n,)
-                    for i in range(nverts):
-                        v = face_idx[i]
-                        accum[v] += normals_fv[offset + i] * weights[i]
-                    offset += nverts
+                for run in np.split(counts_array, np.flatnonzero(np.diff(counts_array)) + 1):
+                    if not len(run):
+                        continue
+                    size = int(run[0])
+                    if size < 3 or offset + size * len(run) > len(indices):
+                        # Preserve indexing and validation for malformed polygons.
+                        for _ in run:
+                            face = indices[offset : offset + size]
+                            weights = corner_angles(points[face])
+                            for i in range(size):
+                                accum[face[i]] += normals_fv[offset + i] * weights[i]
+                            offset += size
+                        continue
+                    faces_per_batch = max(1, 32768 // size)
+                    for first in range(0, len(run), faces_per_batch):
+                        end = offset + min(faces_per_batch, len(run) - first) * size
+                        face = indices[offset:end]
+                        weights = _polygon_corner_angles(points[face].reshape(-1, size, 3)).reshape(-1)
+                        np.add.at(accum, face, normals_fv[offset:end] * weights[:, None])
+                        offset = end
 
                 vertex_normals = accum / np.clip(np.linalg.norm(accum, axis=1, keepdims=True), 1e-20, None)
                 normals = vertex_normals.astype(np.float32)
@@ -794,111 +805,67 @@ def get_mesh(
     return mesh_out
 
 
-def _newell_normal(P: np.ndarray) -> np.ndarray:
-    """Newell's method for polygon normal (not normalized)."""
-    x = y = z = 0.0
-    n = len(P)
-    for i in range(n):
-        p0 = P[i]
-        p1 = P[(i + 1) % n]
-        x += (p0[1] - p1[1]) * (p0[2] + p1[2])
-        y += (p0[2] - p1[2]) * (p0[0] + p1[0])
-        z += (p0[0] - p1[0]) * (p0[1] + p1[1])
-    return np.array([x, y, z], dtype=np.float64)
+def _polygon_corner_angles(points: np.ndarray) -> np.ndarray:
+    """Project equal-size polygon faces onto their Newell planes and measure their corner angles."""
+    following = np.roll(points, -1, axis=1)
+    delta = points - following
+    paired = points + following
+    # Accumulate Newell's products along each face in its authored order.
+    normal = np.stack(
+        [np.cumsum(delta[:, :, i] * paired[:, :, (i + 1) % 3], axis=1)[:, -1] for i in (1, 2, 0)], axis=-1
+    )
+    length = np.linalg.norm(normal, axis=1, keepdims=True)
+    valid_face = length >= 1e-20
+    np.divide(normal, length, out=normal, where=valid_face)
 
+    # Project into a local tangent plane using the same axis choice for every face.
+    axis = np.zeros_like(normal)
+    use_z = np.abs(normal[:, 2]) < 0.9
+    axis[use_z, 2] = 1.0
+    axis[~use_z, 0] = 1.0
+    tangent = np.cross(axis, normal)
+    length = np.linalg.norm(tangent, axis=1, keepdims=True)
+    np.divide(tangent, length, out=tangent, where=length >= 1e-20)
+    bitangent = np.cross(normal, tangent)
+    centered = points - points.mean(axis=1, keepdims=True)
+    x = (centered @ tangent[:, :, None])[:, :, 0]
+    y = (centered @ bitangent[:, :, None])[:, :, 0]
 
-def _orthonormal_basis_from_normal(n: np.ndarray):
-    """Given a unit normal n, return orthonormal (tangent u, bitangent v, normal n)."""
-    # Pick the largest non-collinear axis for stability
-    if abs(n[2]) < 0.9:
-        a = np.array([0.0, 0.0, 1.0])
-    else:
-        a = np.array([1.0, 0.0, 0.0])
-    u = np.cross(a, n)
-    nu = np.linalg.norm(u)
-    if nu < 1e-20:
-        # fallback (degenerate normal); pick arbitrary
-        u = np.array([1.0, 0.0, 0.0])
-    else:
-        u /= nu
-    v = np.cross(n, u)
-    return u, v, n
+    ax = np.roll(x, 1, axis=1) - x
+    ay = np.roll(y, 1, axis=1) - y
+    bx = np.roll(x, -1, axis=1) - x
+    by = np.roll(y, -1, axis=1) - y
+    a_len = np.hypot(ax, ay)
+    b_len = np.hypot(bx, by)
+    valid = valid_face & (a_len > 1e-30) & (b_len > 1e-30)
+    np.divide(ax, a_len, out=ax, where=valid)
+    np.divide(ay, a_len, out=ay, where=valid)
+    np.divide(bx, b_len, out=bx, where=valid)
+    np.divide(by, b_len, out=by, where=valid)
+    cross = ax * by - ay * bx
+    dot = np.clip(ax * bx + ay * by, -1.0, 1.0)
+    angles = np.zeros_like(cross)
+    np.arctan2(np.abs(cross), dot, out=angles, where=valid)
+    return angles
 
 
 def corner_angles(face_pos: np.ndarray) -> np.ndarray:
+    """Compute interior corner angles in radians for a polygon in winding order.
+
+    Returns an angle in [0, pi] for each corner, with zero for degenerate edges
+    or a polygon whose Newell normal has negligible magnitude.
     """
-    Compute interior corner angles (radians) for a single polygon face.
-
-    Args:
-        face_pos: (N, 3) float array
-            Vertex positions of the face in winding order (CW or CCW).
-
-    Returns:
-        angles: (N,) float array
-            Interior angle at each vertex in [0, pi] (radians). For degenerate
-            corners/edges, the angle is set to 0.
-    """
-    P = np.asarray(face_pos, dtype=np.float64)
-    N = len(P)
-    if N < 3:
-        return np.zeros((N,), dtype=np.float64)
-
-    # Face plane via Newell
-    n = _newell_normal(P)
-    n_norm = np.linalg.norm(n)
-    if n_norm < 1e-20:
-        # Degenerate polygon (nearly collinear); fallback: use 3D formula via atan2 on cross/dot
-        # after constructing tangents from edges. But simplest is to return zeros.
-        return np.zeros((N,), dtype=np.float64)
-    n /= n_norm
-
-    # Local 2D frame on the plane
-    u, v, _ = _orthonormal_basis_from_normal(n)
-
-    # Project to 2D (u,v)
-    # (subtract centroid for numerical stability)
-    c = P.mean(axis=0)
-    Q = P - c
-    x = Q @ u  # (N,)
-    y = Q @ v  # (N,)
-
-    # Roll arrays to get prev/next for each vertex
-    x_prev = np.roll(x, 1)
-    y_prev = np.roll(y, 1)
-    x_next = np.roll(x, -1)
-    y_next = np.roll(y, -1)
-
-    # Edge vectors at each corner (pointing into the corner from prev/next to current)
-    # a: current->prev, b: current->next (sign doesn't matter for angle magnitude)
-    ax = x_prev - x
-    ay = y_prev - y
-    bx = x_next - x
-    by = y_next - y
-
-    # Normalize edge vectors to improve numerical stability on very different scales
-    a_len = np.hypot(ax, ay)
-    b_len = np.hypot(bx, by)
-    valid = (a_len > 1e-30) & (b_len > 1e-30)
-    ax[valid] /= a_len[valid]
-    ay[valid] /= a_len[valid]
-    bx[valid] /= b_len[valid]
-    by[valid] /= b_len[valid]
-
-    # Angle via atan2(||a x b||, a·b) in 2D; ||a x b|| = |ax*by - ay*bx|
-    cross = ax * by - ay * bx
-    dot = ax * bx + ay * by
-    # Clamp dot to [-1,1] only where needed; atan2 handles it well, but clamp helps with noise
-    dot = np.clip(dot, -1.0, 1.0)
-
-    angles = np.zeros((N,), dtype=np.float64)
-    angles[valid] = np.arctan2(np.abs(cross[valid]), dot[valid])  # [0, pi]
-
-    return angles
+    points = np.asarray(face_pos, dtype=np.float64)
+    if len(points) < 3:
+        return np.zeros(len(points), dtype=np.float64)
+    return _polygon_corner_angles(points[None])[0]
 
 
 def _fan_triangulation_corner_indices(counts: Sequence[int]) -> np.ndarray:
     """Return polygon-corner indices for fan-triangulated faces."""
     counts = np.asarray(counts, dtype=np.int32)
+    if np.all(counts == 3):
+        return np.arange(3 * len(counts), dtype=np.int32).reshape(-1, 3)
     triangle_counts = counts - 2
     num_tris = int(np.sum(triangle_counts))
     if num_tris <= 0:
@@ -1345,9 +1312,11 @@ def _split_corners_into_vertices(
 
     # Number the output vertices by the corner that created them, matching the order a
     # purely sequential pass over the corners would produce.
+    corner_creator = np.full(corner_count, -1, dtype=np.int64)
+    corner_creator[creation_corners] = np.arange(len(creation_corners))
+    provisional_in_final_order = corner_creator[corner_creator >= 0]
     final_of_provisional = np.empty(len(creation_corners), dtype=np.int64)
-    final_of_provisional[np.argsort(creation_corners, kind="stable")] = np.arange(len(creation_corners))
-    provisional_in_final_order = np.argsort(final_of_provisional, kind="stable")
+    final_of_provisional[provisional_in_final_order] = np.arange(len(creation_corners))
 
     new_indices = np.empty(corner_count, dtype=indices.dtype)
     new_indices[order] = final_of_provisional[provisional_of_corner]

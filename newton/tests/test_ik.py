@@ -280,6 +280,28 @@ def test_convergence_autodiff(test, device):
     _convergence_test_planar(test, device, ik.IKJacobianType.AUTODIFF)
 
 
+def test_updated_analytic_objective(test, device):
+    model = _build_two_link_planar(device)
+    targets = wp.array([[1.1, 0.8, 0.0]], dtype=wp.vec3, device=device)
+    obj = ik.IKObjectivePosition(1, wp.vec3(0.5, 0.0, 0.0), targets)
+    solver = ik.IKSolver(model, 1, [obj], jacobian_mode=ik.IKJacobianType.ANALYTIC)
+    seed = wp.zeros((1, 2), dtype=wp.float32, device=device)
+    out = wp.zeros_like(seed)
+    solver.step(seed, out, iterations=4)
+
+    obj.link_offset[0] = 0.15
+    obj.weight = 0.7
+    obj.target_positions = wp.array([[0.4, 1.1, 0.0]], dtype=wp.vec3, device=device)
+    solver.step(seed, out, iterations=4, step_size=0.8)
+
+    fresh = ik.IKObjectivePosition(1, wp.vec3(0.15, 0.0, 0.0), obj.target_positions, weight=0.7)
+    reference = ik.IKSolver(model, 1, [fresh], jacobian_mode=ik.IKJacobianType.ANALYTIC)
+    expected = wp.zeros_like(seed)
+    reference.step(seed, expected, iterations=4, step_size=0.8)
+    np.testing.assert_array_equal(out.numpy(), expected.numpy())
+    np.testing.assert_array_equal(solver.costs.numpy(), reference.costs.numpy())
+
+
 def test_convergence_analytic(test, device):
     _convergence_test_planar(test, device, ik.IKJacobianType.ANALYTIC)
 
@@ -793,6 +815,7 @@ class TestIKModes(unittest.TestCase):
 # Planar REV-REV convergence
 add_function_test(TestIKModes, "test_convergence_autodiff", test_convergence_autodiff, devices)
 add_function_test(TestIKModes, "test_convergence_analytic", test_convergence_analytic, devices)
+add_function_test(TestIKModes, "test_updated_analytic_objective", test_updated_analytic_objective, devices)
 add_function_test(TestIKModes, "test_convergence_mixed", test_convergence_mixed, devices)
 
 # FREE-joint convergence

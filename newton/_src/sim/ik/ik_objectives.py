@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 import warp as wp
 
+from ...core.launch import LaunchCache
 from ..model import Model
 from .ik_common import IKJacobianType
 
@@ -56,6 +57,7 @@ class IKObjective:
 
     def __init__(self) -> None:
         # Optimizers assign these before first use via set_batch_layout().
+        self._launch = LaunchCache()
         self.total_residuals = None
         self.residual_offset = None
         self.n_batch = None
@@ -403,7 +405,7 @@ class IKObjectivePosition(IKObjective):
                 indices, shape [n_batch], used to fetch ``target_positions``.
         """
         count = body_q.shape[0]
-        wp.launch(
+        self._launch(
             _pos_residuals,
             dim=count,
             inputs=[
@@ -490,7 +492,7 @@ class IKObjectivePosition(IKObjective):
         """
         n_dofs = model.joint_dof_count
 
-        wp.launch(
+        self._launch(
             _pos_jac_analytic,
             dim=[body_q.shape[0], n_dofs],
             inputs=[
@@ -679,7 +681,7 @@ class IKObjectiveJointLimit(IKObjective):
                 problems.
         """
         count = joint_q.shape[0]
-        wp.launch(
+        self._launch(
             _limit_residuals,
             dim=[count, self.n_dofs],
             inputs=[
@@ -758,7 +760,7 @@ class IKObjectiveJointLimit(IKObjective):
             start_idx: First residual row reserved for this objective.
         """
         count = joint_q.shape[0]
-        wp.launch(
+        self._launch(
             _limit_jac_analytic,
             dim=[count, self.n_dofs],
             inputs=[
@@ -1014,7 +1016,7 @@ class IKObjectiveRotation(IKObjective):
                 indices, shape [n_batch], used to fetch ``target_rotations``.
         """
         count = body_q.shape[0]
-        wp.launch(
+        self._launch(
             _rot_residuals,
             dim=count,
             inputs=[
@@ -1102,7 +1104,7 @@ class IKObjectiveRotation(IKObjective):
         """
         n_dofs = model.joint_dof_count
 
-        wp.launch(
+        self._launch(
             _rot_jac_analytic,
             dim=[body_q.shape[0], n_dofs],
             inputs=[

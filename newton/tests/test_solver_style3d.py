@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton import NewtonDeprecationWarning
+from newton._src.solvers.style3d import linear_solver as linear
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -245,6 +246,34 @@ def test_high_valence_pd_matrix(test, device):
 
 
 class TestSolverStyle3D(unittest.TestCase):
+    def test_cpu_pcg_reads_current_hessian_products(self):
+        """Match each iteration's CPU residual and search direction with the recorded differentiable solve."""
+        dim = 8
+        matrix = linear.SparseMatrixELL()
+        matrix.num_nz = wp.zeros(dim, dtype=int, device="cpu")
+        matrix.nz_ell = wp.zeros((2, dim), dtype=linear.NonZeroEntry, device="cpu")
+        diagonal = wp.empty(dim, dtype=float, device="cpu")
+        rhs = wp.empty(dim, dtype=wp.vec3, device="cpu")
+        guess = wp.empty_like(rhs)
+        wp.launch(linear.generate_test_data_kernel, dim, [dim, 5.0, matrix, diagonal, rhs, guess], device="cpu")
+        inverse = wp.full(dim, 0.2, dtype=float, device="cpu")
+        first = wp.full(dim, wp.vec3(0.01), dtype=wp.vec3, device="cpu")
+        second = wp.full(dim, wp.vec3(0.02), dtype=wp.vec3, device="cpu")
+
+        def solve():
+            pcg = linear.PcgSolver(dim, "cpu", maxIter=4)
+            x = wp.empty_like(guess)
+            # One product for x0, then a fresh callback result for each of four iterations.
+            products = iter([first, second, None, second, first])
+            pcg.solve(matrix, diagonal, guess, rhs, inverse, x, 4, lambda _: next(products))
+            return [a.numpy().copy() for a in (x, pcg.r, pcg.z, pcg.p, pcg.Ap, pcg.rTz, pcg.pTAp)]
+
+        eager = solve()
+        with wp.Tape():
+            recorded = solve()
+        for actual, expected in zip(eager, recorded, strict=True):
+            np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
         self.assertEqual(_compute_max_neighbors(0, [], []), 0)

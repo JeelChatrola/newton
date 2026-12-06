@@ -9,6 +9,7 @@ import warp as wp
 import newton
 from newton._src.core import quat_between_axes
 from newton._src.geometry.inertia import (
+    _transform_inertia_host,
     compute_inertia_box,
     compute_inertia_capsule,
     compute_inertia_cone,
@@ -16,12 +17,25 @@ from newton._src.geometry.inertia import (
     compute_inertia_mesh,
     compute_inertia_shape,
     compute_inertia_sphere,
+    transform_inertia,
 )
 from newton._src.geometry.types import GeoType
 from newton.tests.unittest_utils import assert_np_equal
 
 
 class TestInertia(unittest.TestCase):
+    def test_rotated_and_shifted_host_inertia(self):
+        rng = np.random.default_rng(731)
+        for i in range(16):
+            basis = rng.normal(size=(3, 3))
+            inertia = wp.mat33(basis.T @ basis)
+            quat = wp.quat(rng.normal(size=4)) if i % 2 else None
+            offset = wp.vec3(rng.normal(size=3))
+            mass = float(rng.uniform(0.1, 10.0))
+            expected = transform_inertia(mass, inertia, offset, wp.quat_identity() if quat is None else quat)
+            actual = _transform_inertia_host(mass, inertia, offset, quat)
+            self.assertEqual(bytes(actual), bytes(expected))
+
     def test_cube_mesh_inertia(self):
         # Unit cube
         vertices = [

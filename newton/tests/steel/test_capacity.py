@@ -1390,6 +1390,7 @@ def _sweep_block_bytes(solver):
         pair_cache=solver._mfgs_pair_cache,
         torsion_links=solver._mfgs_torsion_links,
         stream_mf_lambda=solver._mfgs_stream_mf_lambda,
+        cache_single_body_normals=solver._mfgs_cache_single_body_normals,
     )
 
 

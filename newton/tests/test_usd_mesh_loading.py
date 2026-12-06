@@ -231,6 +231,28 @@ class TestUsdMeshHelpers(unittest.TestCase):
                 np.testing.assert_array_equal(mapped.vertices, mesh.vertices)
                 np.testing.assert_array_equal(point_indices[mapped.indices], [0, 1, 2, 0, 3, 1])
 
+    def test_mixed_faces_weighted_shading(self):
+        """Accumulate authored corner normals on triangles and quads in input order."""
+        from pxr import Usd, UsdGeom
+
+        stage = Usd.Stage.CreateInMemory()
+        source = UsdGeom.Mesh.Define(stage, "/Mixed")
+        source.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1)])
+        # The origin has a 45-degree corner in the triangle, a 90-degree corner
+        # in the quad, and two zero-weight corners in the degenerate triangle.
+        source.CreateFaceVertexCountsAttr([3, 4, 3])
+        source.CreateFaceVertexIndicesAttr([0, 1, 2, 0, 1, 2, 3, 0, 0, 4])
+        source.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+        normals = source.CreateNormalsAttr([(0, 0, 1)] * 3 + [(0, 1, 0)] * 4 + [(1, 0, 0)] * 3)
+        options = {"load_normals": True, "compute_inertia": False, "face_varying_normal_conversion": "angle_weighted"}
+        mesh = newton.usd.get_mesh(source.GetPrim(), **options)
+        np.testing.assert_allclose(mesh.normals[0], np.array([0, 2, 1]) / math.sqrt(5), atol=1e-6)
+        np.testing.assert_array_equal(mesh.normals[4], [0, 0, 0])
+
+        normals.Set([(0, 1, 0)] * 3 + [(0, 0, 1)] * 4 + [(1, 0, 0)] * 3)
+        updated = newton.usd.get_mesh(source.GetPrim(), **options)
+        np.testing.assert_allclose(updated.normals[0], np.array([0, 1, 2]) / math.sqrt(5), atol=1e-6)
+
     def test_sensor_renders_resolved_shading(self):
         """Render sharp and smooth imported normals through the camera sensor."""
         from pxr import Usd

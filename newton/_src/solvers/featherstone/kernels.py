@@ -2476,6 +2476,8 @@ def eval_fk_with_velocity_conversion(
     state: State,
     mask: wp.array[bool] | None = None,
     indices: wp.array[int] | None = None,
+    *,
+    launch=wp.launch,
 ):
     """
     Evaluates Featherstone FK from internal free-joint speeds and writes public body twists.
@@ -2503,7 +2505,7 @@ def eval_fk_with_velocity_conversion(
     else:
         num_articulations = model.articulation_count
 
-    wp.launch(
+    launch(
         kernel=eval_articulation_fk_with_velocity_conversion,
         dim=num_articulations,
         inputs=[
