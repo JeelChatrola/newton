@@ -808,6 +808,11 @@ def get_mesh(
 
 def _polygon_corner_angles(points: np.ndarray) -> np.ndarray:
     """Project equal-size polygon faces onto their Newell planes and measure their corner angles."""
+
+    def vector_lengths(vectors: np.ndarray) -> np.ndarray:
+        # Match the dot product used by np.linalg.norm on a single vector.
+        return np.sqrt((vectors[:, None, :] @ vectors[:, :, None])[:, 0])
+
     following = np.roll(points, -1, axis=1)
     delta = points - following
     paired = points + following
@@ -815,7 +820,7 @@ def _polygon_corner_angles(points: np.ndarray) -> np.ndarray:
     normal = np.stack(
         [np.cumsum(delta[:, :, i] * paired[:, :, (i + 1) % 3], axis=1)[:, -1] for i in (1, 2, 0)], axis=-1
     )
-    length = np.linalg.norm(normal, axis=1, keepdims=True)
+    length = vector_lengths(normal)
     valid_face = length >= 1e-20
     np.divide(normal, length, out=normal, where=valid_face)
 
@@ -825,7 +830,7 @@ def _polygon_corner_angles(points: np.ndarray) -> np.ndarray:
     axis[use_z, 2] = 1.0
     axis[~use_z, 0] = 1.0
     tangent = np.cross(axis, normal)
-    length = np.linalg.norm(tangent, axis=1, keepdims=True)
+    length = vector_lengths(tangent)
     np.divide(tangent, length, out=tangent, where=length >= 1e-20)
     bitangent = np.cross(normal, tangent)
     centered = points - points.mean(axis=1, keepdims=True)

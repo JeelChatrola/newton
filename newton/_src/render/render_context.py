@@ -74,7 +74,7 @@ def _disjoint_cpu_outputs(inputs, outputs):
     ranges = [(array.ptr, array.ptr + array.capacity) for array in read_arrays if array.ptr]
     for image in outputs:
         if image is not None:
-            if not image.ptr:
+            if not image.is_contiguous or not image.ptr:
                 return False
             start, end = image.ptr, image.ptr + image.capacity
             if any(start < hi and lo < end for lo, hi in ranges):

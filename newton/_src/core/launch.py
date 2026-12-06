@@ -10,8 +10,8 @@ import warp as wp
 from warp._src.codegen import StructInstance
 
 
-def _argument_key(arg):
-    if type(arg) is wp.array or arg is None or type(arg) is int:
+def _value_key(arg):
+    if arg is None:
         return arg
     if isinstance(arg, int):
         return type(arg), int(arg)
@@ -26,6 +26,11 @@ def _argument_key(arg):
         return type(arg), arg.tobytes()
     # Interop objects and array subclasses can change their storage or layout.
     return NotImplemented
+
+
+def _argument_keys(bindings):
+    # Callers retain the bindings for as long as this key is used.
+    return [id(arg) if type(arg) is wp.array else _value_key(arg) for arg in bindings]
 
 
 def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_dim=256, record_tape=True, tiled=False):
@@ -47,7 +52,8 @@ def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_di
         and not wp.config.verify_cuda
         and wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.RELAXED
     ):
-        args = tuple(map(_argument_key, (*inputs, *outputs)))
+        bindings = (*inputs, *outputs)
+        args = _argument_keys(bindings)
         if NotImplemented not in args:
             executable = kernel.module.load(device, block_dim)
             key = (kernel, executable, bounds, block_dim, tiled, args)
@@ -68,7 +74,8 @@ def launch_cached(previous, kernel, *, dim, inputs, outputs=(), device, block_di
     )
     if key is not None and command is not None:
         command.launch()
-        return key, command
+        # Hold the original bindings so live cache entries cannot recycle an array ID.
+        return key, command, bindings
     return None
 
 

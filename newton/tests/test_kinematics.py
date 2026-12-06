@@ -633,7 +633,7 @@ def test_solver_fk_prismatic_descendant_linear_velocity_matches_finite_differenc
 
 
 def test_fk_with_indices(test, device):
-    """Test eval_fk with articulation indices parameter"""
+    """Update selected articulations and read rebound joint frames during graph replay."""
     builder = newton.ModelBuilder()
 
     # Create 3 simple pendulums (articulations)
@@ -708,6 +708,22 @@ def test_fk_with_indices(test, device):
     test.assertAlmostEqual(body_q[5, 0], 5.0, places=6)  # body 5 x position
     test.assertAlmostEqual(body_q[4, 1], 0.0, places=6)  # body 4 y position
     test.assertAlmostEqual(body_q[5, 1], 0.0, places=6)  # body 5 y position
+
+    if model.device.is_cuda:
+        # Bind a new, initially identical frame array. Replay must read its live contents.
+        model.joint_X_p = wp.clone(model.joint_X_p)
+        newton.eval_fk(model, joint_q, joint_qd, state, indices=indices)
+        with wp.ScopedStream(wp.Stream(model.device), sync_exit=True):
+            with wp.ScopedCapture(device=model.device) as capture:
+                newton.eval_fk(model, joint_q, joint_qd, state, indices=indices)
+            frames = model.joint_X_p.numpy()
+            for delta in (1.0, -2.0):
+                frames[2, 0] = 2.0 + delta
+                model.joint_X_p.assign(frames)
+                wp.capture_launch(capture.graph)
+                poses = state.body_q.numpy()
+                np.testing.assert_allclose(poses[2:4, 0], body_q[2:4, 0] + delta, rtol=0, atol=1e-6)
+                np.testing.assert_array_equal(poses[[0, 1, 4, 5]], body_q[[0, 1, 4, 5]])
 
 
 def test_ik_with_indices(test, device):

@@ -15,7 +15,7 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
-from ...core.launch import LaunchCache, _argument_key
+from ...core.launch import LaunchCache, _argument_keys
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
@@ -4236,12 +4236,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         groups = tuple(self.model.particle_color_groups)
         if not groups or any(type(group) is not wp.array or not group.size for group in groups):
             return False
-        args = tuple(
-            map(
-                _argument_key,
-                (dt, *elastic_inputs, self.pos_prev_collision_detection, self.particle_displacements, world_residual),
-            )
-        )
+        bindings = (dt, *elastic_inputs, self.pos_prev_collision_detection, self.particle_displacements, world_residual)
+        args = _argument_keys(bindings)
         if NotImplemented in args:
             return False
         if device.is_cuda:
@@ -4253,18 +4249,19 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             kernel,
             kernel.module.load(device, block_dim),
             apply_unconstrained_color.module.load(device, 256 if device.is_cuda else 1),
-            groups,
-            tuple(group.size for group in groups),
+            tuple((id(group), group, group.size) for group in groups),
             block_dim,
             args,
         )
-        previous = self._particle_sweep_graphs.get(pos)
+        # Retain the bindings together with the graph whose nodes reference them.
+        pos_id = id(pos)
+        previous = self._particle_sweep_graphs.get(pos_id)
         if previous is None or previous[0] != key:
             if previous is None and len(self._particle_sweep_graphs) == 2:
                 self._particle_sweep_graphs.pop(next(iter(self._particle_sweep_graphs)))
-            self._particle_sweep_graphs[pos] = (key, self._particle_sweep_step, None)
+            self._particle_sweep_graphs[pos_id] = (key, self._particle_sweep_step, None, bindings)
             return False
-        _, first_step, sweep = previous
+        _, first_step, sweep, retained = previous
         if sweep is None:
             # Avoid building graphs for one-off bindings or a timestep that changes every step.
             if first_step == self._particle_sweep_step:
@@ -4285,7 +4282,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                         self._launch_particle_elasticity(wp.launch, group, dt, elastic_inputs, world_residual)
                         self._publish_particle_color(wp.launch, group, pos)
                 sweep = capture.graph
-            self._particle_sweep_graphs[pos] = (key, first_step, sweep)
+            self._particle_sweep_graphs[pos_id] = (key, first_step, sweep, retained)
         if device.is_cpu:
             for command in sweep:
                 command.launch()

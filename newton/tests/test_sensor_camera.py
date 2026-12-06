@@ -10,6 +10,7 @@ import warp as wp
 
 import newton
 from newton._src.geometry.types import SH_C0
+from newton._src.render.render_context import _disjoint_cpu_outputs
 from newton._src.render.types import LightType
 from newton._src.render.utils import Utils
 from newton.sensors import (
@@ -838,6 +839,81 @@ class TestSensorCamera(unittest.TestCase):
         depth.zero_()
         camera.update(state, camera_transforms, rays, depth_image=depth)
         self.assertEqual(float(depth.numpy()[center]), 0.0)
+
+    def test_cpu_render_buffer_overlap(self):
+        """Allow contiguous disjoint outputs and serialize strided or overlapping image storage."""
+        storage = wp.empty(32, dtype=float, device="cpu")
+        self.assertTrue(_disjoint_cpu_outputs([storage[:8]], [storage[8:16], None]))
+        self.assertFalse(_disjoint_cpu_outputs([storage[:8]], [storage[4:12]]))
+        self.assertFalse(_disjoint_cpu_outputs([], [storage[:16], storage[8:24]]))
+        self.assertFalse(_disjoint_cpu_outputs([], [storage[::2]]))
+
+    def test_cpu_batch_renders_textured_views(self):
+        """Render repeated batches against single-view color and depth on the same textured BVH."""
+        width = height = 64
+        model, camera = self._build_sphere_scene()
+        camera.default_render_config = SensorCamera.RenderConfig(
+            enable_textures=True, texture_projection_mode=SensorCamera.TextureProjectionMode.CUBIC
+        )
+        camera.assign_checkerboard_material(shape_indices=[0], checker_size=4)
+        state = model.state()
+        rays = self._rays(width, height)
+        poses = np.tile(_IDENTITY_XFORM, (2, 1))
+        poses[1, 0] = 0.6
+        transforms = wp.array(poses, dtype=wp.transformf, device="cpu")
+        worlds = wp.zeros(2, dtype=int, device="cpu")
+        color = camera.allocate_image_color(2, width, height)
+        depth = camera.allocate_image_depth(2, width, height)
+        for i in range(2):
+            camera.update(
+                state,
+                transforms[i : i + 1],
+                rays,
+                world_indices=worlds[i : i + 1],
+                color_image=color[i : i + 1],
+                depth_image=depth[i : i + 1],
+            )
+        reference_color = color.numpy().copy()
+        reference_depth = depth.numpy().copy()
+        self.assertFalse(np.array_equal(reference_color[0], reference_color[1]))
+        self.assertGreater(float(reference_depth.max()), 0.0)
+
+        for _ in range(3):
+            color.zero_()
+            depth.fill_(-1.0)
+            camera.update(state, transforms, rays, world_indices=worlds, color_image=color, depth_image=depth)
+            np.testing.assert_array_equal(color.numpy(), reference_color)
+            np.testing.assert_array_equal(depth.numpy(), reference_depth)
+
+    @requires("warp_optix")
+    @unittest.skipUnless(wp.is_cuda_available(), "requires CUDA")
+    def test_optix_world_plane_table_updates(self):
+        """Render current per-world plane indices after edits and after replacing the table."""
+        device = "cuda:0"
+        builder = newton.ModelBuilder()
+        builder.add_shape_plane(plane=(0, 0, 1, 5))
+        builder.begin_world()
+        near = builder.add_shape_plane(plane=(0, 0, 1, 1))
+        far = builder.add_shape_plane(plane=(0, 0, 1, 3))
+        builder.end_world()
+        model = builder.finalize(device=device)
+        state = model.state()
+        model.bvh_build_shapes(state, backend="optix")
+        camera = SensorCamera(model, backend="optix")
+        rays = self._rays(1, 1, device=device)
+        transform = self._identity_transforms(1, device=device)
+        depth = camera.allocate_image_depth(1, 1, 1)
+
+        def center_depth():
+            camera.update(state, transform, rays, depth_image=depth)
+            return float(depth.numpy()[0, 0, 0])
+
+        self.assertAlmostEqual(center_depth(), 1.0)
+        planes = model.optix_shapes.world_planes
+        planes.assign(np.array([[-1, far]], dtype=np.int32))
+        self.assertAlmostEqual(center_depth(), 3.0)
+        model.optix_shapes.world_planes = wp.array([[near, -1]], dtype=int, device=device)
+        self.assertAlmostEqual(center_depth(), 1.0)
 
     def test_convex_hull_renders_like_its_mesh(self, device: str = "cpu", backend: str = "warp") -> None:
         """Verify convex-hull shapes render, matching the same geometry added as a triangle mesh.
