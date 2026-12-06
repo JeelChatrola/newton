@@ -2243,6 +2243,17 @@ def test_free_patch_sweep_matches_serial_rows(test, device):
         solver._mf_impulses.numpy().view(np.uint32), serial._mf_impulses.numpy().view(np.uint32)
     )
 
+    # Point contacts with uniform tangent pairs never form a run of consecutive normals.
+    point, _, point_trace = _row_phase_rollout(model, friction_anchor_beta=0.0, **options)
+    test.assertFalse(point._mfgs_cache_single_body_normals)
+    cached, _, cached_trace = _row_phase_rollout(
+        model, reference={"cache_single_body_normals": True}, friction_anchor_beta=0.0, **options
+    )
+    np.testing.assert_array_equal(point_trace.view(np.uint32), cached_trace.view(np.uint32))
+    np.testing.assert_array_equal(
+        point._mf_impulses.numpy().view(np.uint32), cached._mf_impulses.numpy().view(np.uint32)
+    )
+
 
 add_function_test(
     TestSteelMatrixFreePairCache,

@@ -6890,8 +6890,10 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             # Long contact runs can repay the extra shared loads. In sparse scenes
             # and large batches retain the smaller sweep kernel and its occupancy.
+            # Uniform point contacts insert two tangent rows after every normal.
             self._mfgs_cache_single_body_normals = (
                 self._max_world_dofs == 6
+                and (self._friction_anchors_enabled or not self._friction_every_contact)
                 and mf_rows <= 256
                 and self._articulation_constraint_max <= 32
                 and model.shape_count >= 4 * self._world_count

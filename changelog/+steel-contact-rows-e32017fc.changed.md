@@ -1,1 +1,1 @@
-Reduce free-body contact setup work in `SolverSteel` and accelerate CUDA sweeps over consecutive contact normals in patch friction mode.
+Reduce free-body contact setup work in `SolverSteel` and accelerate CUDA sweeps over consecutive contact normals in patch friction mode. Use the smaller CUDA sweep for point contacts with a tangent pair on every normal.
