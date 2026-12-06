@@ -8,6 +8,7 @@ import warnings
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -4188,7 +4189,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             dim = blocks * block_dim
         else:
             kernel, dim, block_dim = solve_elasticity, group.size, 256
-        launch(
+        return launch(
             kernel,
             dim=dim,
             block_dim=block_dim,
@@ -4198,7 +4199,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         )
 
     def _publish_particle_color(self, launch, group, pos):
-        launch(
+        return launch(
             apply_unconstrained_color,
             dim=group.size,
             inputs=[group, self.pos_prev_collision_detection, self.particle_displacements, pos],
@@ -4211,7 +4212,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if (
             device.runtime.tape is not None
             or device.is_capturing
-            or device.stream.cuda_stream in (None, 0, 1)
+            or (device.is_cuda and device.stream.cuda_stream in (None, 0, 1))
+            or (device.is_cpu and wp.config.enable_cpu_blocks)
             or wp.config.verify_cuda
             or wp.config.print_launches
             or wp.config.launch_array_access_mode != wp.config.LaunchArrayAccessMode.RELAXED
@@ -4228,12 +4230,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         )
         if NotImplemented in args:
             return False
-        kernel = self._tiled_elasticity_kernel
-        block_dim = self._tiled_elasticity_particles_per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+        if device.is_cuda:
+            kernel = self._tiled_elasticity_kernel
+            block_dim = self._tiled_elasticity_particles_per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+        else:
+            kernel, block_dim = solve_elasticity, 1
         key = (
             kernel,
             kernel.module.load(device, block_dim),
-            apply_unconstrained_color.module.load(device, 256),
+            apply_unconstrained_color.module.load(device, 256 if device.is_cuda else 1),
             groups,
             tuple(group.size for group in groups),
             block_dim,
@@ -4245,20 +4250,33 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 self._particle_sweep_graphs.pop(next(iter(self._particle_sweep_graphs)))
             self._particle_sweep_graphs[pos] = (key, self._particle_sweep_step, None)
             return False
-        _, first_step, graph = previous
-        if graph is None:
+        _, first_step, sweep = previous
+        if sweep is None:
             # Avoid building graphs for one-off bindings or a timestep that changes every step.
             if first_step == self._particle_sweep_step:
                 return False
             # All kernels have already run eagerly with these bindings. Record separate nodes so
             # even adjacent vertices in a caller-supplied color see the preceding color's positions.
-            with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+            if device.is_cpu:
+                # Record ordinary CPU kernels individually. CPU graph capture is process-wide.
+                record = partial(wp.launch, record_cmd=True)
+                commands = []
                 for group in groups:
-                    self._launch_particle_elasticity(wp.launch, group, dt, elastic_inputs, world_residual)
-                    self._publish_particle_color(wp.launch, group, pos)
-            graph = capture.graph
-            self._particle_sweep_graphs[pos] = (key, first_step, graph)
-        wp.capture_launch(graph)
+                    commands.append(self._launch_particle_elasticity(record, group, dt, elastic_inputs, world_residual))
+                    commands.append(self._publish_particle_color(record, group, pos))
+                sweep = tuple(commands)
+            else:
+                with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+                    for group in groups:
+                        self._launch_particle_elasticity(wp.launch, group, dt, elastic_inputs, world_residual)
+                        self._publish_particle_color(wp.launch, group, pos)
+                sweep = capture.graph
+            self._particle_sweep_graphs[pos] = (key, first_step, sweep)
+        if device.is_cpu:
+            for command in sweep:
+                command.launch()
+        else:
+            wp.capture_launch(sweep)
         return True
 
     def _solve_particle_iteration(
@@ -4322,8 +4340,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self.model.particle_world,
         )
         if (
-            self.use_particle_tile_solve
-            and self.device.is_cuda
+            (self.device.is_cpu or self.use_particle_tile_solve)
             and contacts is None
             and not self.particle_enable_self_contact
             and not model.attachment_particle_body_count

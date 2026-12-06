@@ -8,6 +8,7 @@ import math
 import sys
 import unittest
 import warnings
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10444,7 +10445,7 @@ def _elastic_sweep_live_inputs(test, device):
         model = _kinematic_cloth_model(device, kinematic=[0], dim=3)
         solver = newton.solvers.SolverVBD(model, iterations=4)
         state, dest, control = model.state(), model.state(), model.control()
-        alt_stream = wp.Stream(device)
+        alt_stream = wp.Stream(device) if device.is_cuda else None
         snapshots = []
         for step in range(13):
             if step == 4:
@@ -10468,7 +10469,10 @@ def _elastic_sweep_live_inputs(test, device):
             target[0, 2] += 0.001
             control.particle_target_q.assign(target)
             dt = 0.001 if step < 10 else 0.002
-            with wp.ScopedStream(alt_stream if step % 2 else wp.get_stream(device)):
+            stream = (
+                wp.ScopedStream(alt_stream if step % 2 else wp.get_stream(device)) if device.is_cuda else nullcontext()
+            )
+            with stream:
                 if eager or step == 11:
                     with wp.Tape():
                         solver.step(state, dest, control, None, dt)
@@ -10489,7 +10493,7 @@ def _elastic_sweep_live_inputs(test, device):
         np.testing.assert_array_equal(value, reference)
 
 
-add_function_test(TestSolverVBD, "test_elastic_sweep_live_inputs", _elastic_sweep_live_inputs, devices=cuda_devices)
+add_function_test(TestSolverVBD, "test_elastic_sweep_live_inputs", _elastic_sweep_live_inputs, devices=devices)
 
 
 def _run_kinematic_steps(model, solver, steps, dt, indices, offset_per_step, control=None):

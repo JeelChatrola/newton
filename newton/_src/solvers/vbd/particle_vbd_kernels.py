@@ -539,6 +539,66 @@ def compute_angle_derivative(
     return dsin_dx * cos_theta - dcos_dx * sin_theta
 
 
+@wp.func_native(
+    """
+    #if defined(__CUDA_ARCH__)
+    return false;
+    #else
+    return true;
+    #endif
+    """
+)
+def _use_cpu_hinge_products() -> bool: ...
+
+
+# Warp accumulates each matrix product from a positive zero with an explicit FMA
+# in increasing inner-index order. Keep that order for the two nonzero terms.
+@wp.func_native(
+    """
+    wp::mat33 result;
+    for (int i = 0; i < 3; ++i) {
+        const float u = p.data[i][0], v = p.data[i][1], w = p.data[i][2];
+        result.data[i][0] = fmaf(w, -a[1], fmaf(v, a[2], 0.0f));
+        result.data[i][1] = fmaf(w, a[0], fmaf(u, -a[2], 0.0f));
+        result.data[i][2] = fmaf(v, -a[0], fmaf(u, a[1], 0.0f));
+    }
+    return result;
+    """,
+    adj_snippet="""
+    wp::mat33 s = wp::skew(a), adj_s(0.0f);
+    wp::adj_mul(p, s, adj_p, adj_s, adj_ret);
+    wp::adj_skew(a, adj_a, adj_s);
+    """,
+)
+def _mul_skew(p: wp.mat33, a: wp.vec3) -> wp.mat33: ...
+
+
+@wp.func_native(
+    """
+    wp::mat33 result;
+    for (int i = 0; i < 3; ++i) {
+        const float u = p.data[0][i], v = p.data[1][i], w = p.data[2][i];
+        result.data[0][i] = fmaf(a[1], w, fmaf(-a[2], v, 0.0f));
+        result.data[1][i] = fmaf(-a[0], w, fmaf(a[2], u, 0.0f));
+        result.data[2][i] = fmaf(a[0], v, fmaf(-a[1], u, 0.0f));
+    }
+    return result;
+    """,
+    adj_snippet="""
+    wp::mat33 s = wp::skew(a), adj_s(0.0f);
+    wp::adj_mul(s, p, adj_s, adj_p, adj_ret);
+    wp::adj_skew(a, adj_a, adj_s);
+    """,
+)
+def _skew_mul(a: wp.vec3, p: wp.mat33) -> wp.mat33: ...
+
+
+@wp.func(inline=True)
+def _normal_skew(norm: float, unit: wp.vec3, side: wp.vec3):
+    projection = (1.0 / norm) * (wp.identity(n=3, dtype=float) - wp.outer(unit, unit))
+    return _mul_skew(projection, side)
+
+
 @wp.func
 def evaluate_dihedral_angle_based_bending_force_hessian(
     bending_index: int,
@@ -604,7 +664,39 @@ def evaluate_dihedral_angle_based_bending_force_hessian(
     k = stiffness * rest_len
     dE_dtheta = k * (theta - edge_rest_angle[bending_index])
 
-    if selected_corner_only:
+    if (
+        selected_corner_only
+        and _use_cpu_hinge_products()
+        and v_order >= 0
+        and v_order < 4
+        # The degeneracy checks bound inverse normal length by 1e14. Limit edge
+        # components so projected normal derivatives stay finite in float32. The dense
+        # expression below retains IEEE zero-times-infinity behavior at extreme scales.
+        and e_norm < 1.0e17
+        and wp.length_sq(x02) < 1.0e34
+        and wp.length_sq(x13) < 1.0e34
+    ):
+        if v_order == 0:
+            dn1 = _normal_skew(n1_norm, n1_hat, e)
+            # Subtract from positive zero just as in the dense product, including at flat hinges.
+            dsin = wp.transpose(wp.mat33(0.0) - _skew_mul(n2_hat, dn1)) * e_hat
+            dcos = wp.transpose(dn1) * n2_hat + wp.mat33(0.0) * n1_hat
+        elif v_order == 1:
+            dn2 = _normal_skew(n2_norm, n2_hat, -e)
+            dsin = wp.transpose(_skew_mul(n1_hat, dn2)) * e_hat
+            dcos = wp.mat33(0.0) * n2_hat + wp.transpose(dn2) * n1_hat
+        else:
+            side1 = -x03
+            side2 = x13
+            if v_order == 3:
+                side1 = x02
+                side2 = -x12
+            dn1 = _normal_skew(n1_norm, n1_hat, side1)
+            dn2 = _normal_skew(n2_norm, n2_hat, side2)
+            dsin = wp.transpose(_skew_mul(n1_hat, dn2) - _skew_mul(n2_hat, dn1)) * e_hat
+            dcos = wp.transpose(dn1) * n2_hat + wp.transpose(dn2) * n1_hat
+        dtheta_dx = dsin * cos_theta - dcos * sin_theta
+    elif selected_corner_only:
         # A triangle tile owns a single corner of this hinge.
         raw1_dx = wp.skew(e)
         raw2_dx = -raw1_dx
