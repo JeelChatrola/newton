@@ -543,6 +543,62 @@ def test_reconstruction_preserves_unilateral_shift(test, device):
     np.testing.assert_allclose(scaled, baseline, rtol=1e-6, atol=1e-6)
 
 
+def _nodal_collision_data(nv):
+    empty = sp.bsr_zeros(0, 0, block_type=float)
+    return CollisionData(
+        collider_mat=empty,
+        transposed_collider_mat=empty,
+        collider_friction=wp.full(nv, -1.0),
+        collider_adhesion=wp.zeros(nv),
+        collider_normals=wp.zeros(nv, dtype=wp.vec3),
+        collider_velocities=wp.zeros(nv, dtype=wp.vec3),
+        rigidity_operator=None,
+        collider_impulse=wp.zeros(nv, dtype=wp.vec3),
+    )
+
+
+def test_single_batch_graph_handle(test, device):
+    """Preserve the default graph handle and match its result for a single eager batch."""
+    if device.is_cuda and not wp.is_conditional_graph_supported():
+        test.skipTest("conditional CUDA graph support is required")
+    with _coupled_rheology(device) as (operator, store):
+        collision = _nodal_collision_data(operator.momentum.velocity.shape[0])
+        strain = np.linspace(-0.003, 0.002, 6 * operator.size, dtype=np.float32).reshape(-1, 6)
+
+        def solve(budget, **options):
+            operator.rheology.elastic_strain_delta.assign(strain)
+            operator.rheology.stress.zero_()
+            operator.momentum.velocity.zero_()
+            collision.collider_impulse.zero_()
+            return solve_rheology(
+                "jacobi",
+                budget,
+                0.0,
+                operator.momentum,
+                operator.rheology,
+                collision,
+                operator.delassus_scale,
+                temporary_store=store,
+                verbose=False,
+                **options,
+            )
+
+        # A signed int32 stop counter interprets this negative Python integer as 50.
+        for budget in (5, 50 - 2**32):
+            with test.subTest(budget=budget):
+                test.assertIsInstance(solve(budget), wp.Graph)
+                stress = operator.rheology.stress.numpy()
+                velocity = operator.momentum.velocity.numpy()
+                test.assertGreater(np.linalg.norm(stress), 0.0)
+                handle = solve(budget, require_graph_handle=False)
+                if budget == 5:
+                    test.assertIsNone(handle)
+                else:
+                    test.assertIsInstance(handle, wp.Graph)
+                np.testing.assert_array_equal(operator.rheology.stress.numpy(), stress)
+                np.testing.assert_array_equal(operator.momentum.velocity.numpy(), velocity)
+
+
 def test_majorized_rheology_solve(test, device, capture=False):
     """Match the coupled elastic/contact solve to its dense equations."""
     with _coupled_rheology(device) as (operator, store):
@@ -553,17 +609,7 @@ def test_majorized_rheology_solve(test, device, capture=False):
         free_velocity = np.zeros(3 * nv, dtype=np.float32)
         free_velocity[2] = -0.02
         free_device = wp.array(free_velocity.reshape(nv, 3), dtype=wp.vec3)
-        empty = sp.bsr_zeros(0, 0, block_type=float)
-        collision = CollisionData(
-            collider_mat=empty,
-            transposed_collider_mat=empty,
-            collider_friction=wp.full(nv, -1.0),
-            collider_adhesion=wp.zeros(nv),
-            collider_normals=wp.zeros(nv, dtype=wp.vec3),
-            collider_velocities=wp.zeros(nv, dtype=wp.vec3),
-            rigidity_operator=None,
-            collider_impulse=wp.zeros(nv, dtype=wp.vec3),
-        )
+        collision = _nodal_collision_data(nv)
         W = (B * inverse_mass) @ B.T + C
         delassus_scale = wp.array([np.mean(np.diag(W))], dtype=float, device=operator.momentum.velocity.device)
         modes = ("gs", "gs-soa", "gs-batched", "jacobi", ("cg", "gs"), ("cg", "jacobi", "gs-batched"))
@@ -3410,6 +3456,9 @@ add_function_test(
     "test_reconstruction_preserves_unilateral_shift",
     test_reconstruction_preserves_unilateral_shift,
     devices=devices,
+)
+add_function_test(
+    TestImplicitMPM, "test_single_batch_graph_handle", test_single_batch_graph_handle, devices=basic_devices
 )
 add_function_test(TestImplicitMPM, "test_majorized_rheology_solve", test_majorized_rheology_solve, devices=devices)
 add_function_test(TestImplicitMPM, "test_majorizer_capture", test_majorizer_capture, devices=get_cuda_test_devices())

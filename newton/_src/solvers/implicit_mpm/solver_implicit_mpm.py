@@ -4864,6 +4864,7 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                 scratch.delassus_scale,
                 temporary_store=self.temporary_store,
                 use_graph=self._use_cuda_graph,
+                require_graph_handle=False,
                 verbose=self.verbose,
                 acceleration=self._rheology_acceleration,
             )
