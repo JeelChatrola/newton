@@ -2514,6 +2514,64 @@ def test_shared_solver_globalizes_external_multiworld_colliders(test, device):
     test.assertEqual(np.unique(collider.face_material_index.numpy()).shape[0], 2)
 
 
+def test_dense_moving_particle_partition(test, device):
+    """Reuse a stable dense lattice while refreshing weights and equal-count occupancy changes."""
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+    SolverImplicitMPM.register_custom_attributes(builder)
+    positions = np.array(
+        [(0.05, 0.05, 0.05), (0.65, 0.05, 0.05), (0.05, 0.35, 0.35), (0.25, 0.15, 0.15)], dtype=np.float32
+    )
+    for position in positions:
+        builder.add_particle(pos=position, vel=wp.vec3(0.0), mass=0.01, radius=0.02)
+    model = builder.finalize(device=device)
+    solver = SolverImplicitMPM(
+        model,
+        config=SolverImplicitMPM.Config(
+            grid_type="dense", integration_scheme="pic", voxel_size=0.1, solver="jacobi", max_iterations=4
+        ),
+    )
+    source, dest = model.state(), model.state()
+    control = model.control()
+    solver.step(source, dest, control, None, 0.001)
+    previous = solver._scratchpad.domain.geometry_partition
+    initial_velocity = dest.velocity_field
+    initial_coordinates = solver._scratchpad.density_pic.particle_coords.numpy().copy()
+
+    positions[-1, 0] += 0.01
+    source.particle_q.assign(positions)
+    solver.step(source, dest, control, None, 0.001)
+    test.assertIs(solver._scratchpad.domain.geometry_partition, previous)
+    test.assertIsNot(initial_velocity, dest.velocity_field)
+    coordinates = solver._scratchpad.density_pic.particle_coords.numpy()
+    test.assertGreater(abs(coordinates[-1, 0] - initial_coordinates[-1, 0]), 0.05)
+
+    positions[-1, 0] += 0.2
+    source.particle_q.assign(positions)
+    solver.step(source, dest, control, None, 0.001)
+    current = solver._scratchpad.domain.geometry_partition
+    test.assertIsNot(current, previous)
+    test.assertEqual(current.cell_count(), previous.cell_count())
+    test.assertFalse(
+        np.array_equal(
+            current.cell_arg_value(device).cell_index.numpy(), previous.cell_arg_value(device).cell_index.numpy()
+        )
+    )
+
+    if device.is_cuda:
+        stream = wp.Stream(device)
+        with wp.ScopedStream(stream):
+            solver.step(source, dest, control, None, 0.001)
+            on_stream = solver._scratchpad.domain.geometry_partition
+            test.assertIsNot(on_stream, current)
+            solver.step(source, dest, control, None, 0.001)
+            test.assertIs(solver._scratchpad.domain.geometry_partition, on_stream)
+            wp.synchronize_stream(stream)
+
+    with wp.ScopedDevice(device), wp.Tape():
+        pic = solver._particles_to_cells(source.particle_q)
+    test.assertIsNot(pic.domain.geometry_partition, current)
+
+
 def test_pic_strain_basis_empty_cells(test, device):
     """Construct and step a particle-based strain basis on grids with empty cells.
 
@@ -3698,6 +3756,10 @@ add_function_test(
     "test_shared_solver_globalizes_external_multiworld_colliders",
     test_shared_solver_globalizes_external_multiworld_colliders,
     devices=basic_devices,
+)
+
+add_function_test(
+    TestImplicitMPM, "test_dense_moving_particle_partition", test_dense_moving_particle_partition, devices=basic_devices
 )
 
 add_function_test(

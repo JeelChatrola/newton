@@ -188,6 +188,17 @@ def _sparse_grid_rebuild_error(status: int) -> RuntimeError:
     return RuntimeError(f"Implicit MPM sparse grid rebuild failed with status {status}.")
 
 
+@wp.kernel(module="unique", enable_backward=False)
+def _check_active_cells(
+    mask: wp.array[int],
+    previous_indices: wp.array[int],
+    changed: wp.array[int],
+):
+    cell = wp.tid()
+    if (mask[cell] != 0) != (previous_indices[cell] != fem.NULL_ELEMENT_INDEX):
+        wp.atomic_max(changed, 0, 1)
+
+
 @wp.kernel(enable_backward=False)
 def _clear_sparse_grid_rebuild_status_masked(
     world_mask: wp.array[wp.bool],
@@ -338,6 +349,10 @@ class ImplicitMPMScratchpad:
 
     def __init__(self):
         self.grid = None
+        self.domain = None
+        self.dense_partition_key = None
+        self.dense_partition = None
+        self.reuse_dense_spaces = False
         self.particle_cells = None
         self.contact_pic = None
         self.collision_pic = None
@@ -413,7 +428,18 @@ class ImplicitMPMScratchpad:
     ):
         """Define velocity and strain function spaces over the given geometry."""
 
+        self.reuse_dense_spaces = (
+            max_cell_count < 0
+            and self.dense_partition is not None
+            and self.domain is not None
+            and self.dense_partition is self.domain.geometry_partition
+            and self.dense_partition is pic.domain.geometry_partition
+        )
         self.domain = pic.domain
+        if self.reuse_dense_spaces:
+            # These grid bases and restrictions depend only on the retained partition.
+            # Per-step fields still rebind below and the particle quadrature is new.
+            return
 
         use_pic_collider_basis = collider_basis_str[:3] == "pic"
         use_pic_strain_basis = strain_basis_str[:3] == "pic"
@@ -564,7 +590,8 @@ class ImplicitMPMScratchpad:
         vel_space_partition = vel_space_restriction.space_partition
 
         if (
-            self.velocity_test is not None
+            not self.reuse_dense_spaces
+            and self.velocity_test is not None
             and self.velocity_test.space_restriction.space_partition == vel_space_partition
         ):
             return
@@ -606,7 +633,8 @@ class ImplicitMPMScratchpad:
         collision_space_partition = collision_space_restriction.space_partition
 
         if (
-            self.collider_fraction_test is not None
+            not self.reuse_dense_spaces
+            and self.collider_fraction_test is not None
             and self.collider_fraction_test.space_restriction.space_partition == collision_space_partition
         ):
             return
@@ -645,7 +673,8 @@ class ImplicitMPMScratchpad:
         strain_space_partition = strain_space_restriction.space_partition
 
         if (
-            self.sym_strain_test is not None
+            not self.reuse_dense_spaces
+            and self.sym_strain_test is not None
             and self.sym_strain_test.space_restriction.space_partition == strain_space_partition
         ):
             return
@@ -3281,6 +3310,55 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             temporary_store=self.temporary_store,
         )
 
+        # An uncapped dense grid has stable geometry and node numbering whenever
+        # its physical lattice and exact active-cell mask are unchanged. PIC bins,
+        # weights, particle data and the nonlinear operators still rebuild each step.
+        scratch = self._scratchpad
+        key = None
+        if (
+            self.grid_type == "dense"
+            and max_cell_count < 0
+            and not self._separate_worlds
+            and not self.model.requires_grad
+            and not positions.requires_grad
+            and positions.device.runtime.tape is None
+            and not positions.device.is_capturing
+            and not self.collider_basis.startswith("pic")
+            and not self.strain_basis.startswith("pic")
+        ):
+            stream = wp.get_stream(positions.device) if positions.device.is_cuda else None
+            key = (
+                tuple(grid.res),
+                tuple(grid.bounds_lo),
+                tuple(grid.bounds_hi),
+                self.velocity_basis,
+                self.collider_basis,
+                self.strain_basis,
+                stream.cuda_stream if stream is not None else None,
+            )
+            if key == scratch.dense_partition_key:
+                previous = scratch.dense_partition
+                changed = fem.borrow_temporary(self.temporary_store, shape=1, dtype=int, device=positions.device)
+                changed.zero_()
+                wp.launch(
+                    _check_active_cells,
+                    dim=grid.cell_count(),
+                    inputs=[active_cells, previous.cell_arg_value(positions.device).partition_cell_index, changed],
+                    device=positions.device,
+                )
+                if positions.device.is_cuda:
+                    result = fem.borrow_temporary(self.temporary_store, shape=1, dtype=int, device="cpu", pinned=True)
+                    wp.copy(result, changed, stream=stream)
+                    wp.synchronize_stream(stream)
+                    same = result.numpy()[0] == 0
+                    result.release()
+                else:
+                    same = changed.numpy()[0] == 0
+                changed.release()
+                if same:
+                    active_cells.release()
+                    return previous
+
         partition = fem.ExplicitGeometryPartition(
             grid,
             cell_mask=active_cells,
@@ -3289,7 +3367,8 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
             temporary_store=self.temporary_store,
         )
         active_cells.release()
-
+        scratch.dense_partition_key = key
+        scratch.dense_partition = partition if key is not None else None
         return partition
 
     def _rebuild_scratchpad(self, pic: fem.PicQuadrature):

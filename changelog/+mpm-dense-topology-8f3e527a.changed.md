@@ -1,0 +1,1 @@
+Reuse grid partitions and finite element spaces for uncapped dense ImplicitMPM grids when the lattice bounds and occupied cells stay the same. Particle coordinates, quadrature weights and material terms update on every step.
