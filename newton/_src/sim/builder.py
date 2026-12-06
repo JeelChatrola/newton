@@ -5214,18 +5214,29 @@ class ModelBuilder:
             if spec.compaction_policy == "color_groups":
                 kind = self._builder_frequency_key(spec.frequency)
                 source_groups = [np.asarray(group, dtype=np.int64) for group in source]
-                # Combine (size, chunk) plans per world and materialize once: same
-                # composition as sequential add_world() merges in O(total) instead
-                # of O(worlds^2). Destination chunks carry no offset (None).
-                plan = [(len(group), [(group, None)]) for group in destination]
-                for start in starts(kind).tolist():
-                    plan = combine_independent_coloring_plan(
-                        plan, [(len(group), [(group, start)]) for group in source_groups]
-                    )
+                color_starts = starts(kind)
+                plan = combine_independent_coloring_plan(
+                    [(len(group), [group]) for group in destination],
+                    [(len(group), [group + color_starts[0]]) for group in source_groups],
+                )
+                if copy_count > 1:
+                    # Shift all remaining copies of each source color together.
+                    copies = [
+                        (len(group), group + color_starts[1:].reshape((-1,) + (1,) * group.ndim))
+                        for group in source_groups
+                    ]
+                    copies.sort(key=operator.itemgetter(0), reverse=True)
+                    for copy_index in range(copy_count - 1):
+                        plan.sort(key=operator.itemgetter(0))
+                        # After the first merge, the plan has at least as many
+                        # groups as the source, so each new chunk is appended.
+                        for index, (source_size, rows) in enumerate(copies):
+                            size, chunks = plan[index]
+                            chunks.append(rows[copy_index])
+                            plan[index] = (size + source_size, chunks)
                 merged_groups = []
                 for _, chunks in plan:
-                    parts = [group if offset is None else group + offset for group, offset in chunks]
-                    merged_groups.append(parts[0] if len(parts) == 1 else np.concatenate(parts))
+                    merged_groups.append(chunks[0] if len(chunks) == 1 else np.concatenate(chunks))
                 setattr(self, attr, merged_groups)
             elif attr.endswith("_label"):
                 if not has_label_prefix:
