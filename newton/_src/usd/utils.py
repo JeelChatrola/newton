@@ -440,6 +440,25 @@ def get_transform_matrix(prim: Usd.Prim, local: bool = True, xform_cache: UsdGeo
     return wp.mat44.from_buffer_copy(np.ascontiguousarray(mat.T, dtype=np.float32))
 
 
+def _decompose_float32_matrix(matrix: wp.mat44) -> tuple[wp.vec3, wp.quat, wp.vec3]:
+    """Decompose an import transform with Warp's host float32 rounding rules."""
+    rows = np.asarray(matrix).reshape(4, 4)
+    # Warp's host function indexes a matrix as Python floats. Its dot products
+    # round to float32 at sqrt, then each normalized entry rounds at mat33.
+    basis = rows[:3, :3].astype(np.float64)
+    with np.errstate(all="ignore"):
+        squared = basis[0] ** 2 + basis[1] ** 2 + basis[2] ** 2
+        scale = np.sqrt(squared.astype(np.float32))
+        np.divide(basis, scale, out=basis, where=scale != 0)
+        rotation_matrix = wp.mat33.from_buffer_copy(basis.astype(np.float32))
+    rotation = wp.quat()
+    _builtin("wp_builtin_quat_from_matrix_mat33f")(rotation_matrix, ctypes.byref(rotation))
+    # Warp's generic function returns vector(3, float32) for both vectors;
+    # the scale is part of add_usd()'s public path_shape_scale mapping.
+    vec3_type = wp.types.vector(3, wp.float32)
+    return vec3_type.from_buffer_copy(rows[:3, 3].copy()), rotation, vec3_type.from_buffer_copy(scale)
+
+
 def get_transform(prim: Usd.Prim, local: bool = True, xform_cache: UsdGeom.XformCache | None = None) -> wp.transform:
     """
     Extract the transform (position and rotation) from a USD Xform prim.

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import inspect
 import itertools
 import logging
@@ -29,7 +30,7 @@ import warp as wp
 
 from ..core import quat_between_axes
 from ..core._warnings import _external_warning_stacklevel
-from ..core.host_transform import transform_inverse, transform_multiply, transform_vector
+from ..core.host_transform import _builtin, transform_inverse, transform_multiply, transform_vector
 from ..core.types import Axis, Transform
 from ..geometry import Mesh, ShapeFlags, compute_inertia_sphere
 from ..sim.builder import ModelBuilder
@@ -949,7 +950,9 @@ def parse_usd(
         # keep the host path from dispatching a scaled transform composition.
         matrix = wp.mat44()
         values = np.asarray(matrix).reshape(4, 4)
-        values[:3, :3] = np.asarray(wp.quat_to_matrix(xform.q)).reshape(3, 3)
+        rotation = wp.mat33()
+        _builtin("wp_builtin_quat_to_matrix_quatf")(xform.q, ctypes.byref(rotation))
+        values[:3, :3] = np.asarray(rotation).reshape(3, 3)
         values[:3, 3] = xform.p
         values[3, 3] = 1.0
         return matrix
@@ -1091,14 +1094,21 @@ def parse_usd(
 
     bodies_with_visual_shapes: set[int] = set()
     body_site_frame_cache = {}
+    last_body_pose: bytes | None = None
+    last_inverse_body = wp.mat44()
+
+    def _mul_mat44(a: wp.mat44, b: wp.mat44) -> wp.mat44:
+        product = wp.mat44()
+        _builtin("wp_builtin_mul_mat44f_mat44f")(a, b, ctypes.byref(product))
+        return product
 
     def _get_prim_world_mat(prim, articulation_root_xform, apply_incoming):
         prim_world_mat = usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
         if articulation_root_xform is not None:
-            rebase_mat = _xform_to_mat44(wp.transform_inverse(articulation_root_xform))
-            prim_world_mat = rebase_mat @ prim_world_mat
+            rebase_mat = _xform_to_mat44(transform_inverse(articulation_root_xform))
+            prim_world_mat = _mul_mat44(rebase_mat, prim_world_mat)
         if apply_incoming:
-            prim_world_mat = incoming_world_mat @ prim_world_mat
+            prim_world_mat = _mul_mat44(incoming_world_mat, prim_world_mat)
         return prim_world_mat
 
     def _load_visual_shape_children(
@@ -1134,6 +1144,8 @@ def parse_usd(
             allow_visual_shapes: Whether non-site geometry may be loaded from this subtree.
             recurse: Whether to inspect child prims after processing ``prim``.
         """
+        nonlocal last_body_pose
+
         if _owns_descendants(prim):
             return
         path_name = str(prim.GetPath())
@@ -1144,7 +1156,12 @@ def parse_usd(
                 _load_visual_shape_children(parent_body_id, prim, body_xform, articulation_root_xform, False)
             return
 
-        is_site = usd.has_applied_api_schema(prim, "NewtonSiteAPI") or usd.has_applied_api_schema(prim, "MjcSiteAPI")
+        # Unregistered schema tokens live in raw list-op metadata. Read it once
+        # for both site APIs on prims whose type has neither registered schema.
+        is_site = prim.HasAPI("NewtonSiteAPI") or prim.HasAPI("MjcSiteAPI")
+        if not is_site:
+            authored_schemas = usd._get_raw_api_schemas(prim)
+            is_site = "NewtonSiteAPI" in authored_schemas or "MjcSiteAPI" in authored_schemas
         if not is_site and path_name in deformable_visual_exclude_paths:
             if recurse:
                 _load_visual_shape_children(
@@ -1186,12 +1203,17 @@ def parse_usd(
         )
         if body_xform is not None:
             # Use the body transform used by the builder to avoid USD/physics pose mismatches.
-            body_world_mat = _xform_to_mat44(body_xform)
-            rel_mat = wp.inverse(body_world_mat) @ prim_world_mat
+            body_key = bytes(body_xform)
+            # Children of a body are visited together. Keep just its last
+            # inverse, checking the pose value in case an import callback edited it.
+            if body_key != last_body_pose:
+                _builtin("wp_builtin_inverse_mat44f")(_xform_to_mat44(body_xform), ctypes.byref(last_inverse_body))
+                last_body_pose = body_key
+            rel_mat = _mul_mat44(last_inverse_body, prim_world_mat)
         else:
             rel_mat = prim_world_mat
 
-        xform_pos, xform_rot, scale = wp.transform_decompose(rel_mat)
+        xform_pos, xform_rot, scale = usd._decompose_float32_matrix(rel_mat)
         if is_site and body_xform is not None:
             # Subtracting the float32 world positions above loses small site offsets
             # far from the origin. Redo the subtraction in USD double precision and
