@@ -371,11 +371,24 @@ def precompute_world_map(shape_world: np.ndarray | list[int], shape_flags: np.nd
 
     # Each local slice contains its world-specific shapes followed by all
     # shared shapes. The last slice contains only the shared shapes.
+    if not len(shared):
+        return local.astype(np.int32), slice_ends.astype(np.int32)
     index_map = np.empty(slice_ends[-1], dtype=np.int32)
     if np.all(counts == counts[0]):
         rows = index_map[: slice_ends[-2]].reshape(len(counts), -1)
         rows[:, : counts[0]] = local.reshape(len(counts), -1)
         rows[:, counts[0] :] = shared
+    elif len(shared) < len(counts):
+        # Fill each shared shape across all worlds at once. The remaining slots
+        # retain the order of the sorted local shapes.
+        regular = index_map[: slice_ends[-2]]
+        local_slots = np.ones(len(regular), dtype=bool)
+        positions = slice_ends[:-1] - len(shared)
+        for shape in shared:
+            regular[positions] = shape
+            local_slots[positions] = False
+            positions += 1
+        regular[local_slots] = local
     else:
         for start, count, end in zip(starts, counts, slice_ends[:-1], strict=True):
             local_end = end - len(shared)

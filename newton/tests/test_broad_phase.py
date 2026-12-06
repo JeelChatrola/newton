@@ -11,7 +11,7 @@ import warp as wp
 
 from newton import NewtonWarning
 from newton._src.geometry import broad_phase_nxn
-from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
+from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base, _sap_sort_short_segments
 from newton._src.geometry.flags import ShapeFlags
 from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseSAP
 from newton.tests.unittest_utils import get_test_devices
@@ -341,6 +341,27 @@ class TestBroadPhase(unittest.TestCase):
             count=broad_phase.max_shapes_per_world,
         )
         self.assertEqual(int(candidate_pair_count.numpy()[0]), 3)
+
+    def test_cpu_short_segment_float_order(self):
+        """Preserve Warp's stable radix order for signed zeros, infinities and NaN payloads."""
+        # Two segments in opposite input orders also check stability of equal keys.
+        bits = np.array(
+            [0x7FC00001, 0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00002, 0xFFC00001, 0x7FC00001, 0],
+            dtype=np.uint32,
+        )
+        keys = np.concatenate((bits, bits[::-1]))
+        size = len(keys)
+        candidate = wp.array(keys.view(np.int32), device="cpu")
+        order = wp.array(np.arange(size, dtype=np.int32), device="cpu")
+        reference = wp.array(np.tile(keys.view(np.float32), 2), device="cpu")
+        expected_order = wp.array(np.arange(2 * size, dtype=np.int32), device="cpu")
+        segments = wp.array([0, len(bits), size], dtype=int, device="cpu")
+
+        wp.utils.segmented_sort_pairs(reference, expected_order, size, segments)
+        wp.launch(_sap_sort_short_segments, dim=2, inputs=[candidate, order, len(bits)], device="cpu")
+
+        np.testing.assert_array_equal(candidate.numpy(), reference.numpy()[:size].view(np.int32))
+        np.testing.assert_array_equal(order.numpy(), expected_order.numpy()[:size])
 
     def test_sap_broadphase_auto(self):
         """Generate correct SAP pairs with automatic sort selection."""

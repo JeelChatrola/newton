@@ -279,6 +279,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         model = self.model
         self.has_kinematic_bodies = False
         self.has_kinematic_joints = False
+        self._has_free_distance_joints = False
         self.descendant_free_distance_joint_indices = None
         self.descendant_free_distance_articulation_indices = None
         self.descendant_free_distance_refresh_joint_starts = None
@@ -296,9 +297,9 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             joint_type = model.joint_type.numpy()
             joint_parent = model.joint_parent.numpy()
             joint_child = model.joint_child.numpy()
-            descendant_free_distance_mask = (
-                (joint_type == int(JointType.FREE)) | (joint_type == int(JointType.DISTANCE))
-            ) & (joint_parent >= 0)
+            free_distance_mask = (joint_type == int(JointType.FREE)) | (joint_type == int(JointType.DISTANCE))
+            self._has_free_distance_joints = bool(np.any(free_distance_mask))
+            descendant_free_distance_mask = free_distance_mask & (joint_parent >= 0)
             if kinematic_mask is not None:
                 descendant_free_distance_mask &= ~kinematic_mask[joint_child]
             if np.any(descendant_free_distance_mask):
@@ -632,6 +633,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
         step_in_place = state_in is state_out
         device = self.model.device
         cache_launches = not device.is_capturing and not requires_grad and device.runtime.tape is None
+        # Only FREE/DISTANCE joints change velocity basis or route their joint force through a body.
+        convert_joint_inputs = self._has_free_distance_joints or requires_grad or device.runtime.tape is not None
         # A simulation commonly alternates input/output states. Retain at most two sets of packed arguments.
         launch = self._step_commands[self._step % 2] if cache_launches else wp.launch
 
@@ -716,7 +719,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             if state_in.body_count:
                 body_f = state_aug.body_f_ext
                 wp.copy(body_f, state_in.body_f)
-                if model.joint_count:
+                if model.joint_count and convert_joint_inputs:
                     launch(
                         accumulate_free_distance_joint_f_to_body_force,
                         dim=model.joint_count,
@@ -759,34 +762,39 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             # articulations
 
             if model.joint_count:
-                launch(
-                    convert_free_distance_joint_qd_public_to_internal,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        model.joint_X_p,
-                        state_in.body_q,
-                        model.body_com,
-                        state_in.joint_qd,
-                    ],
-                    outputs=[state_aug.joint_qd_internal_in],
-                    device=model.device,
-                )
+                joint_qd = state_in.joint_qd
+                joint_f = control.joint_f
+                if convert_joint_inputs:
+                    joint_qd = state_aug.joint_qd_internal_in
+                    joint_f = state_aug.joint_f_internal
+                    launch(
+                        convert_free_distance_joint_qd_public_to_internal,
+                        dim=model.joint_count,
+                        inputs=[
+                            model.joint_type,
+                            model.joint_parent,
+                            model.joint_child,
+                            model.joint_qd_start,
+                            model.joint_X_p,
+                            state_in.body_q,
+                            model.body_com,
+                            state_in.joint_qd,
+                        ],
+                        outputs=[joint_qd],
+                        device=model.device,
+                    )
 
-                launch(
-                    convert_free_distance_joint_f_public_to_internal,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_qd_start,
-                        control.joint_f,
-                    ],
-                    outputs=[state_aug.joint_f_internal],
-                    device=model.device,
-                )
+                    launch(
+                        convert_free_distance_joint_f_public_to_internal,
+                        dim=model.joint_count,
+                        inputs=[
+                            model.joint_type,
+                            model.joint_qd_start,
+                            control.joint_f,
+                        ],
+                        outputs=[joint_f],
+                        device=model.device,
+                    )
 
                 # print("body_X_sc:")
                 # print(state_in.body_q.numpy())
@@ -808,7 +816,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         model.joint_q_start,
                         model.joint_qd_start,
                         state_in.joint_q,
-                        state_aug.joint_qd_internal_in,
+                        joint_qd,
                         None,  # joint_qdd
                         model.joint_axis,
                         model.joint_dof_dim,
@@ -888,8 +896,8 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             control.joint_target_q,
                             control.joint_target_qd,
                             state_in.joint_q,
-                            state_aug.joint_qd_internal_in,
-                            state_aug.joint_f_internal,
+                            joint_qd,
+                            joint_f,
                             model.joint_target_ke,
                             model.joint_target_kd,
                             model.joint_limit_lower,
@@ -1227,7 +1235,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         model.joint_X_c,
                         model.body_com,
                         state_in.joint_q,
-                        state_aug.joint_qd_internal_in,
+                        joint_qd,
                         state_aug.joint_qdd,
                         dt,
                     ],
@@ -1245,7 +1253,7 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                             model.joint_q_start,
                             model.joint_qd_start,
                             state_in.joint_q,
-                            state_aug.joint_qd_internal_in,
+                            joint_qd,
                         ],
                         outputs=[state_out.joint_q, state_aug.joint_qd_internal_out],
                         device=model.device,
@@ -1318,22 +1326,25 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                         state_out,
                     )
 
-                launch(
-                    convert_free_distance_joint_qd_internal_to_public,
-                    dim=model.joint_count,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_qd_start,
-                        model.joint_X_p,
-                        state_out.body_q,
-                        model.body_com,
-                        state_aug.joint_qd_internal_out,
-                    ],
-                    outputs=[state_out.joint_qd],
-                    device=model.device,
-                )
+                if convert_joint_inputs:
+                    launch(
+                        convert_free_distance_joint_qd_internal_to_public,
+                        dim=model.joint_count,
+                        inputs=[
+                            model.joint_type,
+                            model.joint_parent,
+                            model.joint_child,
+                            model.joint_qd_start,
+                            model.joint_X_p,
+                            state_out.body_q,
+                            model.body_com,
+                            state_aug.joint_qd_internal_out,
+                        ],
+                        outputs=[state_out.joint_qd],
+                        device=model.device,
+                    )
+                else:
+                    wp.copy(state_out.joint_qd, state_aug.joint_qd_internal_out, count=model.joint_dof_count)
 
             self.integrate_particles(model, state_in, state_out, dt, control=control, particle_f=particle_f)
 

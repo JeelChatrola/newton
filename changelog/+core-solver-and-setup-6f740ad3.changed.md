@@ -1,0 +1,1 @@
+Speed up fixed-base Featherstone steps, VBD particle sweeps, sweep-and-prune collision queries, mixed-world broad-phase construction, and soft-grid construction. Existing solver and model builder calls use these optimizations automatically.

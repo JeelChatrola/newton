@@ -17,6 +17,7 @@ from typing import Literal
 import numpy as np
 import warp as wp
 
+from ..core.launch import launch_cached
 from ..core.types import Devicelike
 from .broad_phase_common import (
     binary_search,
@@ -114,6 +115,32 @@ def binary_search_segment(
             high = mid
 
     return low
+
+
+@wp.func
+def _float_radix_key(bits: int) -> int:
+    # In signed integer order, invert the magnitude bits of negative floats.
+    # This also preserves the host radix order for signed zeros and NaN payloads.
+    return bits ^ ((bits >> 31) & 0x7FFFFFFF)
+
+
+@wp.kernel(enable_backward=False)
+def _sap_sort_short_segments(keys: wp.array[int], values: wp.array[int], segment_size: int):
+    """Stably sort short CPU segments without building a radix histogram per world."""
+    start = wp.tid() * segment_size
+    for i in range(start + 1, start + segment_size):
+        bits = keys[i]
+        value = values[i]
+        rank = _float_radix_key(bits)
+        j = i
+        while j > start:
+            if _float_radix_key(keys[j - 1]) <= rank:
+                break
+            keys[j] = keys[j - 1]
+            values[j] = values[j - 1]
+            j -= 1
+        keys[j] = bits
+        values[j] = value
 
 
 def _create_tile_sort_kernel(tile_size: int):
@@ -577,6 +604,11 @@ class BroadPhaseSAP:
             device: Device to store the precomputed arrays on. If None, uses CPU for numpy
                 arrays or the device of the input warp array.
         """
+        self._project_command = None
+        self._sort_command = None
+        self._range_command = None
+        self._sweep_command = None
+        self._direction = wp.normalize(wp.vec3(0.5935, 0.7790, 0.1235))
         self.sweep_thread_count_multiplier = sweep_thread_count_multiplier
         self.sort_type = _normalize_sort_mode(sort_type)
         self.tile_block_dim_override = tile_block_dim  # Store user override if provided
@@ -746,11 +778,6 @@ class BroadPhaseSAP:
         compatible (same world or at least one is global). Pairs in filter_pairs (if provided) are excluded.
         The number of pairs found will be written to candidate_pair_count[0].
         """
-        # TODO: Choose an optimal direction
-        # random fixed direction
-        direction = wp.vec3(0.5935, 0.7790, 0.1235)
-        direction = wp.normalize(direction)
-
         max_candidate_pair = candidate_pair.shape[0]
         if not skip_count_zero:
             candidate_pair_count.zero_()
@@ -786,11 +813,12 @@ class BroadPhaseSAP:
             n_filter = num_filter_pairs if num_filter_pairs is not None else filter_pairs.shape[0]
 
         # Project AABBs onto the sweep axis for each world
-        wp.launch(
-            kernel=_sap_project_kernel,
+        self._project_command = launch_cached(
+            self._project_command,
+            _sap_project_kernel,
             dim=(self.world_count, self.max_shapes_per_world),
             inputs=[
-                direction,
+                self._direction,
                 shape_lower,
                 shape_upper,
                 shape_gap,
@@ -812,8 +840,10 @@ class BroadPhaseSAP:
         # Tile sorting handles bounded medium worlds; radix sorting handles the general cases.
         if self.sort_type == "tile" and self.tile_sort_kernel is not None:
             # Use tile-based sort with shared memory
-            wp.launch_tiled(
-                kernel=self.tile_sort_kernel,
+            self._sort_command = launch_cached(
+                self._sort_command,
+                self.tile_sort_kernel,
+                tiled=True,
                 dim=self.world_count,
                 inputs=[
                     self.sap_projection_lower,
@@ -831,6 +861,16 @@ class BroadPhaseSAP:
                 values=self.sap_sort_index,
                 count=self.max_shapes_per_world,
             )
+        elif self.sap_projection_lower.device.is_cpu and self.max_shapes_per_world <= 32:
+            # Warp's host segmented radix sort clears a histogram per world.
+            # Reinterpret keys so insertion sort retains exactly its float ordering.
+            wp.launch(
+                _sap_sort_short_segments,
+                dim=self.world_count,
+                inputs=[self.sap_projection_lower.view(wp.int32), self.sap_sort_index, self.max_shapes_per_world],
+                device=device,
+                record_tape=False,
+            )
         else:
             # The count is the number of actual elements to sort (not including scratch space)
             wp.utils.segmented_sort_pairs(
@@ -841,8 +881,9 @@ class BroadPhaseSAP:
             )
 
         # Compute range of overlapping geometries for each geometry in each world
-        wp.launch(
-            kernel=_sap_range_kernel,
+        self._range_command = launch_cached(
+            self._range_command,
+            _sap_range_kernel,
             dim=(self.world_count, self.max_shapes_per_world),
             inputs=[
                 self.world_slice_ends,
@@ -864,8 +905,9 @@ class BroadPhaseSAP:
         nsweep_in = int(self.sweep_thread_count_multiplier * total_elements)
 
         # Perform the sweep and generate candidate pairs
-        wp.launch(
-            kernel=_sap_broadphase_kernel,
+        self._sweep_command = launch_cached(
+            self._sweep_command,
+            _sap_broadphase_kernel,
             dim=nsweep_in,
             inputs=[
                 shape_lower,

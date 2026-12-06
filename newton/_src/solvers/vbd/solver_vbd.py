@@ -2837,6 +2837,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             residual_history = observables.solver_residual_history
             residual_history.zero_()
 
+        # Only contact, spring and attachment kernels accumulate into these buffers.
+        recording = self.device.runtime.tape is not None
+        accumulates_particle_forces = (
+            self.particle_enable_self_contact
+            or contacts is not None
+            or self.model.spring_count > 0
+            or self.model.attachment_particle_body_count > 0
+        )
         for iter_num in range(self.iterations):
             rigid_due = self.collision_pipeline is not None and self._rigid_collision_is_due(iter_num)
             soft_due = self.particle_enable_self_contact and self._self_contact_is_due(iter_num)
@@ -2856,7 +2864,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
             self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
+            if self.model.particle_count and (iter_num == 0 or accumulates_particle_forces or recording):
+                self.particle_forces.zero_()
+                self.particle_hessians.zero_()
             self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+            # Mid-step collision detection reads the in-place particle iterate.
+            if self.model.particle_count and (iter_num == self.iterations - 1 or recording):
+                wp.copy(state_out.particle_q, state_in.particle_q)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -4313,10 +4327,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else None
         )
 
-        # Zero out forces and hessians
-        self.particle_forces.zero_()
-        self.particle_hessians.zero_()
-
         elastic_inputs = (
             self.particle_q_prev,
             state_in.particle_q,
@@ -4347,7 +4357,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             and not model.spring_count
             and self._replay_particle_elasticity(dt, elastic_inputs, state_in.particle_q, world_residual)
         ):
-            wp.copy(state_out.particle_q, state_in.particle_q)
             return
 
         color_count = len(model.particle_color_groups)
@@ -4509,8 +4518,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 # Only this color changed. Publish its positions after the solve so all
                 # same-color neighbors still see the same inputs for this sweep.
                 self._publish_particle_color(launch, group, state_in.particle_q)
-
-        wp.copy(state_out.particle_q, state_in.particle_q)
 
     def _update_tendon_routing(self, state_in: State, dt: float, report_diagnostics: bool) -> None:
         """Update VBD routed-tendon geometry and rolling rest transfer for this iteration."""
@@ -5377,7 +5384,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         No arrays are copied: internal rigid iterations update
         ``state_in.body_q`` in place, externally integrated rigid bodies are
         supplied through ``state_out``. Particle VBD updates ``state_in.particle_q``
-        in place; ``state_out`` is only synchronized at the end of each iteration.
+        in place and publishes the final iterate to ``state_out``.
         """
         view = State()
         if self.integrate_with_external_rigid_solver:
