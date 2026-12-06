@@ -363,6 +363,28 @@ class TestBroadPhase(unittest.TestCase):
         np.testing.assert_array_equal(candidate.numpy(), reference.numpy()[:size].view(np.int32))
         np.testing.assert_array_equal(order.numpy(), expected_order.numpy()[:size])
 
+    def test_cpu_segmented_sap_replay(self):
+        """Reorder tied projections and find the updated pairs on CPU graph replay."""
+        centers = np.zeros((4, 3), dtype=np.float32)
+        centers[:, 0] = [0, 0, 5, 5]
+        lower = wp.array(centers - 0.1, dtype=wp.vec3, device="cpu")
+        upper = wp.array(centers + 0.1, dtype=wp.vec3, device="cpu")
+        groups = wp.ones(4, dtype=int, device="cpu")
+        worlds = wp.zeros(4, dtype=int, device="cpu")
+        pairs = wp.empty(6, dtype=wp.vec2i, device="cpu")
+        count = wp.zeros(1, dtype=int, device="cpu")
+        broad_phase = BroadPhaseSAP(worlds, sort_type="segmented", device="cpu")
+        with wp.ScopedCapture(device="cpu", apic=True) as capture:
+            broad_phase.launch(lower, upper, None, groups, worlds, 4, pairs, count, device="cpu")
+
+        for x, expected in (([0, 0, 5, 5], [(0, 1), (2, 3)]), ([5, 0, 0, 5], [(1, 2), (0, 3)])):
+            centers[:, 0] = x
+            lower.assign(centers - 0.1)
+            upper.assign(centers + 0.1)
+            wp.capture_launch(capture.graph)
+            self.assertEqual(int(count.numpy()[0]), len(expected))
+            np.testing.assert_array_equal(pairs.numpy()[: len(expected)], expected)
+
     def test_sap_broadphase_auto(self):
         """Generate correct SAP pairs with automatic sort selection."""
         for shape_count in (2, 31, 33, 63, 70, 150, 300):
