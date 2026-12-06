@@ -6526,7 +6526,21 @@ class TestMuJoCoContactForce(unittest.TestCase):
             solver.update_contacts(contacts)
         count = int(contacts.rigid_contact_count.numpy()[0])
         self.assertGreater(count, 0)
-        self.assertTrue(np.isfinite(contacts.rigid_contact_point0.numpy()[:count]).all())
+        original_points = contacts.rigid_contact_point0
+        expected = original_points.numpy()[:count].copy()
+        self.assertTrue(np.isfinite(expected).all())
+
+        # A second export must use the currently bound MuJoCo inputs and Newton outputs.
+        mj_contact = solver.mjw_data.contact
+        positions = mj_contact.pos.numpy()
+        positions[:count, 0] += 0.25
+        mj_contact.pos = wp.array(positions, dtype=wp.vec3, device=model.device)
+        contacts.rigid_contact_point0 = wp.empty_like(original_points)
+        contacts.rigid_contact_point0.fill_(wp.vec3(float("nan")))
+        solver.update_contacts(contacts)
+        np.testing.assert_array_equal(original_points.numpy()[:count], expected)
+        displacement = contacts.rigid_contact_point0.numpy()[:count] - expected
+        np.testing.assert_allclose(np.linalg.norm(displacement, axis=1), 0.25, atol=1e-6)
 
     def test_external_contact_observables_preserve_input_geometry(self):
         """Keep collision rows stable across substeps and map forces past culled rows."""

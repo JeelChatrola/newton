@@ -965,7 +965,15 @@ class TestSCCSolver(NewtonTestCase):
         """
 
         def solve_single_inequality(
-            limit_index: int, bounded: bool = False, initial_lambda: float = 0.0, column_major: bool = False
+            limit_index: int,
+            bounded: bool = False,
+            initial_lambda: float = 0.0,
+            column_major: bool = False,
+            *,
+            first_block: int = -1,
+            block_count: int = 1,
+            max_iterations: int = 1,
+            omega: float = 1.0,
         ) -> tuple[float, np.ndarray]:
             int32_array = lambda values: wp.array(values, dtype=wp.int32, device=self.device)  # noqa: E731
             float_array = lambda values: wp.array(values, dtype=wp.float32, device=self.device)  # noqa: E731
@@ -975,11 +983,11 @@ class TestSCCSolver(NewtonTestCase):
                 [
                     convert_config_to_struct(
                         kamino_config.SCCSolverConfig(
-                            max_alternating_iterations=1,
+                            max_alternating_iterations=max_iterations,
                             inequality_sweeps_per_iteration=1,
                             tolerance=0.0,
                             regularization=1e-6,
-                            omega=1.0,
+                            omega=omega,
                         )
                     )
                 ],
@@ -1041,7 +1049,7 @@ class TestSCCSolver(NewtonTestCase):
                     int32_array([0, 1]),  # inequality_color_starts
                     int32_array([0, 1]),  # inequality_group_starts
                     float_array([0.0]),  # inequality_tangent_cross
-                    -1,  # block_iteration
+                    first_block,  # block_iteration
                     config,
                     body_space,
                     lambdas,
@@ -1054,6 +1062,7 @@ class TestSCCSolver(NewtonTestCase):
                     int32_array([6]),  # transpose_max_cols
                     column_major,  # transpose_column_major
                     0,  # world_start
+                    block_count,
                     # No decoupled joint rows
                     *SparseDecoupledRows(self.device).disabled_inputs(float_array([1.0])),
                 ],
@@ -1076,6 +1085,12 @@ class TestSCCSolver(NewtonTestCase):
             impulse, body = solve_single_inequality(0, initial_lambda=0.2, column_major=column_major)
             self.assertAlmostEqual(impulse, 1.0, places=4)
             np.testing.assert_allclose(body, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], atol=1.0e-5)
+
+        # A batch that extends beyond this world's budget performs just the
+        # remaining two relaxed projections, with the body product rebuilt in between.
+        impulse, body = solve_single_inequality(0, first_block=1, block_count=5, max_iterations=3, omega=0.5)
+        self.assertAlmostEqual(impulse, 0.75, places=4)
+        self.assertAlmostEqual(body[0], impulse, places=6)
 
     def _make_box_on_plane_setup(self, max_world_contacts: int = 4, sparse: bool = False):
         """Build an inequality-only box-on-plane problem and its containers."""

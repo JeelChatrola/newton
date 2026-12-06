@@ -5153,6 +5153,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             enableflags |= mujoco.mjtEnableBit.mjENBL_SLEEP
         self._step = 0
         self._native_step_buffers = None
+        self._mjwarp_mapping_launches = (LaunchCache(), LaunchCache())
         self.use_mujoco_cpu = use_mujoco_cpu
         # Compiled midphase boxes and inertial frames; every BVH refit starts from these.
         self._canonical_bvh_aabb: np.ndarray | None = None
@@ -5991,12 +5992,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     def _convert_contacts_to_mjwarp(self, model: Model, state_in: State, contacts: Contacts):
+        launch = self._mapping_launch(True)
         if self._use_speculative_contacts:
             # The conversion fast path reuses material properties. Restore
             # them before conversion, retaining dim=1 until contact forces
             # from the preceding step have been consumed.
             contact = self.mjw_data.contact
-            wp.launch(
+            launch(
                 speculative.restore_contact_properties,
                 dim=min(self._speculative_clearance.shape[0], self.mjw_data.naconmax),
                 inputs=[
@@ -6057,7 +6059,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         recovery = recovery_contacts or self._empty_mesh_recovery
         # MuJoCo Warp applies contact.surfacevel only with this flag.
         self.mjw_model.flg_surfacevel = contacts.rigid_contact_surface_velocity is not None
-        wp.launch(
+        launch(
             convert_newton_contacts_to_mjwarp_kernel,
             dim=(launch_dim,),
             inputs=[
@@ -6138,7 +6140,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         #    the scratch counter, avoiding a separate pre-conversion memset
         #  - last_contact_generation is only updated after ALL threads in the
         #    main kernel have read it (avoids a cross-block race)
-        wp.launch(
+        launch(
             _sync_nacon_count,
             dim=1,
             inputs=[
@@ -6498,6 +6500,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             buffers = self._native_step_buffers = _NativeStepBuffers(mj_data, device)
         return buffers
 
+    def _mapping_launch(self, is_mjwarp, native_buffers=None):
+        """Reuse Newton mapping commands for the alternating states of an eager step."""
+        if native_buffers is not None:
+            return native_buffers.launches[self._step % 2]
+        device = self.device
+        if is_mjwarp and device.is_cuda and device.runtime.tape is None and not device.is_capturing:
+            return self._mjwarp_mapping_launches[self._step % 2]
+        return wp.launch
+
     def _apply_mjc_control(self, model: Model, state: State, control: Control | None, mj_data: MjWarpData | MjData):
         # Without applied forces only xfrc_applied is written, to clear the previous step's forces.
         apply_control = (control is not None and control.joint_f is not None) or state.body_f is not None
@@ -6505,7 +6516,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             control = None
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
         buffers = None if is_mjwarp else self._native_buffers_for(mj_data, model.device)
-        launch = wp.launch if buffers is None else buffers.launches[self._step % 2]
+        launch = self._mapping_launch(is_mjwarp, buffers)
         single_world_template = False
         if is_mjwarp:
             ctrl = mj_data.ctrl
@@ -6656,7 +6667,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
         buffers = None if is_mjwarp else self._native_buffers_for(mj_data, model.device)
-        launch = wp.launch if buffers is None else buffers.launches[self._step % 2]
+        launch = self._mapping_launch(is_mjwarp, buffers)
         single_world_template = False
         if is_mjwarp:
             # we have an MjWarp Data object
@@ -6892,7 +6903,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """
         is_mjwarp = SolverMuJoCo._data_is_mjwarp(mj_data)
         buffers = None if is_mjwarp else self._native_buffers_for(mj_data, model.device)
-        launch = wp.launch if buffers is None else buffers.launches[self._step % 2]
+        launch = self._mapping_launch(is_mjwarp, buffers)
         single_world_template = False
         if is_mjwarp:
             # we have an MjWarp Data object
@@ -7284,7 +7295,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             if contact_f is not None:
                 contact_f.zero_()
-            wp.launch(
+            launch = self._mapping_launch(True)
+            launch(
                 self._convert_mjw_contacts_to_newton_kernel,
                 dim=contacts.rigid_contact_max if preserve_geometry else mj_data.naconmax,
                 inputs=[

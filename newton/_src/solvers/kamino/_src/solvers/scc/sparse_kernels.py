@@ -735,6 +735,27 @@ def _color_mapped_scc_inequalities(
 
 
 @wp.kernel
+def _initialize_empty_sparse_schedule(
+    inequality_offset: wp.array[int32],
+    num_colors: wp.array[int32],
+    color_starts: wp.array[int32],
+    group_starts: wp.array[int32],
+    bilateral_active_dim: wp.array[int32],
+    solver_status: wp.array[SCCStatus],
+):
+    """Publish the empty world schedules and one direct bilateral iteration."""
+    wid = wp.tid()
+    start = inequality_offset[wid] + wid
+    num_colors[wid] = int32(0)
+    color_starts[start] = int32(0)
+    group_starts[start] = int32(0)
+    bilateral_active_dim[wid] = int32(0)
+    status = SCCStatus()
+    status.iterations = int32(1)
+    solver_status[wid] = status
+
+
+@wp.kernel
 def _group_mapped_scc_inequalities(
     problem_nbc: wp.array[int32],
     problem_nl: wp.array[int32],
@@ -1357,6 +1378,7 @@ def _solve_scc_sparse_inequalities_pgs(
     transpose_max_cols: wp.array[int32],
     transpose_column_major: bool,
     world_start: int32,
+    block_count: int32,
     has_coupled_rows: wp.bool,
     coupled_row: wp.array2d[int32],
     coupled_coef: wp.array2d[float32],
@@ -1376,29 +1398,6 @@ def _solve_scc_sparse_inequalities_pgs(
     nu = nbc + nl + nc
     if nu == 0:
         return
-    # Reconstruct the current body vector before the sweeps. The same block
-    # owns this world's vector throughout, so local barriers replace the
-    # separate masked reset and transpose-product launches.
-    body_offset = transpose_col_start[wid]
-    for column in range(lane, transpose_max_cols[wid], threads_per_world):
-        body_space[body_offset + column] = float32(0.0)
-    _sync_threads()
-    for block_index in range(lane, transpose_num_nzb[wid], threads_per_world):
-        index = transpose_nzb_start[wid] + block_index
-        coordinates = transpose_nzb_coords[index]
-        block = transpose_nzb_values[index]
-        row = transpose_row_start[wid] + coordinates[0]
-        column = body_offset + coordinates[1]
-        if transpose_column_major:
-            value = float32(0.0)
-            for component in range(6):
-                value += block[component] * solution_lambdas[row + component]
-            wp.atomic_add(body_space, column, value)
-        else:
-            value = solution_lambdas[row]
-            for component in range(6):
-                wp.atomic_add(body_space, column + component, block[component] * value)
-    _sync_threads()
     bcio = problem_bcio[wid]
     lio = problem_lio[wid]
     cio = problem_cio[wid]
@@ -1427,7 +1426,35 @@ def _solve_scc_sparse_inequalities_pgs(
         first_tangent_sweep = sweep_count - tangent_sweep_count
     elif block_iteration == int32(_FUSED_BILATERAL_BLOCK):
         sweep_count *= cfg.max_alternating_iterations
-    for _sweep in range(sweep_count):
+    # Only one thread block writes each world. Between direct bilateral solves
+    # it can run consecutive projected blocks locally, rebuilding J^T * lambda
+    # at each original boundary, including its floating-point accumulation.
+    remaining = block_count
+    if block_iteration >= int32(0):
+        remaining = wp.min(remaining, cfg.max_alternating_iterations - block_iteration)
+    _sweep = int32(0)
+    while remaining > int32(0) and _sweep < sweep_count:
+        if _sweep == int32(0):
+            body_offset = transpose_col_start[wid]
+            for column in range(lane, transpose_max_cols[wid], threads_per_world):
+                body_space[body_offset + column] = float32(0.0)
+            _sync_threads()
+            for block_index in range(lane, transpose_num_nzb[wid], threads_per_world):
+                index = transpose_nzb_start[wid] + block_index
+                coordinates = transpose_nzb_coords[index]
+                block = transpose_nzb_values[index]
+                row = transpose_row_start[wid] + coordinates[0]
+                column = body_offset + coordinates[1]
+                if transpose_column_major:
+                    value = float32(0.0)
+                    for component in range(6):
+                        value += block[component] * solution_lambdas[row + component]
+                    wp.atomic_add(body_space, column, value)
+                else:
+                    value = solution_lambdas[row]
+                    for component in range(6):
+                        wp.atomic_add(body_space, column + component, block[component] * value)
+            _sync_threads()
         phase_count = int32(2)
         if block_iteration == int32(_FUSED_INEQUALITY_BLOCK) and _sweep < first_tangent_sweep:
             # Match the dense path's inequality-only normal-load warmup.
@@ -1818,6 +1845,10 @@ def _solve_scc_sparse_inequalities_pgs(
                             body_space[local_x_idx_1 + j] = local_body_1[j]
                     group += threads_per_world
                 _sync_threads()
+        _sweep += int32(1)
+        if _sweep == sweep_count:
+            remaining -= int32(1)
+            _sweep = int32(0)
 
 
 @wp.func_native(

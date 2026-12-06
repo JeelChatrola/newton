@@ -84,6 +84,16 @@ def _eig_inertia(inertia: wp.mat33):
     return wp.mat33(vectors), wp.vec3(values * wp.float64(scale))
 
 
+@wp.func
+def _inertia_eigenvalues(inertia: wp.mat33) -> wp.vec3:
+    # Validation symmetrizes first and only needs the principal moments.
+    # Aligned principal axes yield them directly, including repeated moments.
+    if inertia[0, 1] == 0.0 and inertia[0, 2] == 0.0 and inertia[1, 2] == 0.0:
+        return wp.vec3(inertia[0, 0], inertia[1, 1], inertia[2, 2])
+    _vectors, values = _eig_inertia(inertia)
+    return values
+
+
 @wp.kernel(enable_backward=False, module="unique")
 def compute_body_inverses_kernel(
     body_mass: wp.array[wp.float32],
@@ -1214,7 +1224,7 @@ def validate_and_correct_inertia_kernel(
         inertia = sym
 
         # Use eigendecomposition for proper validation
-        _eigvecs, eigvals = _eig_inertia(inertia)
+        eigvals = _inertia_eigenvalues(inertia)
 
         # Sort eigenvalues to get principal moments (I1 <= I2 <= I3)
         I1, I2, I3 = eigvals[0], eigvals[1], eigvals[2]
@@ -1259,7 +1269,7 @@ def validate_and_correct_inertia_kernel(
         # threshold/extra shift is small. Check the matrix after rounding and
         # keep the final shift representable at the tensor's scale.
         if was_corrected:
-            _eigvecs, eigvals = _eig_inertia(inertia)
+            eigvals = _inertia_eigenvalues(inertia)
             min_eig = wp.min(eigvals[0], wp.min(eigvals[1], eigvals[2]))
             if min_eig <= 0.0:
                 scale = wp.max(wp.abs(inertia[0, 0]), wp.max(wp.abs(inertia[1, 1]), wp.abs(inertia[2, 2])))

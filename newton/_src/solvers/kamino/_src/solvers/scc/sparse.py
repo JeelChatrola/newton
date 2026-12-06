@@ -63,6 +63,7 @@ from .sparse_kernels import (
     _compute_scc_sparse_solution_vectors,
     _expand_colored_contact_groups,
     _group_mapped_scc_inequalities,
+    _initialize_empty_sparse_schedule,
     _invert_small_bilateral_block,
     _map_active_contacts,
     _map_active_limits,
@@ -578,6 +579,7 @@ def _launch_sparse_inequality_pgs(
     enable_compact_schur: bool = False,
     forward_bilateral: bool = False,
     *,
+    block_count: int = 1,
     world_start: int = 0,
     world_count: int | None = None,
 ) -> None:
@@ -661,6 +663,7 @@ def _launch_sparse_inequality_pgs(
             transpose.max_cols,
             column_major,
             world_start,
+            block_count,
         ]
     else:
         delassus.apply_jacobian_transpose(path.data.solution.lambdas, path.body_space, path.all_worlds_mask)
@@ -1464,13 +1467,6 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
     if not _can_use_sparse_colored_inequalities(path):
         raise RuntimeError(_SPARSE_INEQUALITY_TOPOLOGY_ERROR)
 
-    wp.launch(
-        kernel=_initialize_scc_status,
-        dim=path.size.num_worlds,
-        inputs=[path.data.config, path.data.status],
-        device=path.device,
-    )
-    _prepare_sparse_inequality_pgs(path, problem)
     if (
         path.device.is_cpu
         and not path.device.is_capturing
@@ -1482,10 +1478,30 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
         # Capacity can include contacts in a currently separated scene. With no
         # unilateral rows in any world the projected sweeps return immediately
         # and every post-sweep bilateral solve has zero active dimension.
+        state.inequality_body_color_masks.zero_()
+        wp.launch(
+            _initialize_empty_sparse_schedule,
+            dim=path.size.num_worlds,
+            inputs=[
+                problem.data.iio,
+                state.inequality_num_colors,
+                state.inequality_color_starts,
+                state.inequality_group_starts,
+                state.bilateral_active_dim,
+                path.data.status,
+            ],
+            device=path.device,
+        )
         _solve_sparse_bilateral_block(path, problem)
-        state.bilateral_active_dim.zero_()
-        _finish_sparse_bilateral_alternation(path, problem)
+        _compute_sparse_solution_vectors(path, problem)
         return
+    wp.launch(
+        kernel=_initialize_scc_status,
+        dim=path.size.num_worlds,
+        inputs=[path.data.config, path.data.status],
+        device=path.device,
+    )
+    _prepare_sparse_inequality_pgs(path, problem)
     if state._sparse_coupling_allocated:
         _assemble_sparse_bilateral_coupling(path, problem, False)
     _solve_sparse_bilateral_block(path, problem)
@@ -1515,13 +1531,24 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
         device=path.device,
     )
     batch_size = _sparse_alternating_world_batch_size(path)
+    recording_tape = path.device.runtime.tape is not None
     for world_start in range(0, path.size.num_worlds, batch_size):
         world_count = min(batch_size, path.size.num_worlds - world_start)
+        first_block = 0
         for block_iteration in range(path.max_alternating_iterations):
+            solve_bilateral = path.should_solve_bilateral_after_block(block_iteration)
+            if not recording_tape and not solve_bilateral and block_iteration + 1 < path.max_alternating_iterations:
+                continue
             _launch_sparse_inequality_pgs(
-                path, problem, block_iteration, world_start=world_start, world_count=world_count
+                path,
+                problem,
+                first_block,
+                block_count=block_iteration + 1 - first_block,
+                world_start=world_start,
+                world_count=world_count,
             )
-            if path.should_solve_bilateral_after_block(block_iteration):
+            first_block = block_iteration + 1
+            if solve_bilateral:
                 # Active dimensions depend only on configuration and iteration,
                 # so the global mask can be reused by each independent batch.
                 path.set_bilateral_active_dim(problem, block_iteration)

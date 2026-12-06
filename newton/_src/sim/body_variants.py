@@ -448,7 +448,11 @@ class _VariantShapeRows:
         m._variant_row_shapes = wp.array(row_shapes, dtype=wp.int32, device=device)
         # The builder flags of a row, the union written by add_body_variants, before the initial
         # selection overwrites them.
-        m._variant_row_flags = wp.array(m.shape_flags.numpy()[row_shapes], dtype=wp.int32, device=device)
+        m._variant_row_flags = (
+            wp.array(m.shape_flags.numpy()[row_shapes], dtype=wp.int32, device=device)
+            if row_shapes.size
+            else wp.empty(0, dtype=wp.int32, device=device)
+        )
         m._shape_variant_row = wp.array(shape_variant_row, dtype=wp.bool, device=device)
         m._shape_variant_shape = wp.full(shape_count, -1, dtype=wp.int32, device=device)
         m.body_variant = wp.full(builder.body_count, -1, dtype=wp.int32, device=device)

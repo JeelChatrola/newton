@@ -560,6 +560,8 @@ def create_kernel(
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": config.enable_fast_math})
     def render_megakernel(
+        # Index of the first pixel in this launch.
+        pixel_offset: wp.int32,
         # Model and Config
         view_count: wp.int32,
         world_count: wp.int32,
@@ -625,6 +627,7 @@ def create_kernel(
         out_hdr_color: wp.array[wp.vec3f],
     ):
         tid = wp.tid()
+        tid = tid + pixel_offset
 
         if wp.static(config.render_order == RenderOrder.PIXEL_PRIORITY):
             view_index, py, px = tiling.tid_to_coord_pixel_priority(tid, view_count, img_width)

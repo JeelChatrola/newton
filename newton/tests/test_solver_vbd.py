@@ -10437,6 +10437,61 @@ def _kinematic_cloth_model(device, kinematic, dim=2, gravity=(0.0, 0.0, -10.0), 
     return cloth.finalize(device=device)
 
 
+def _elastic_sweep_live_inputs(test, device):
+    """Keep same-color reads, rebound arrays, and caller-owned capture consistent with eager Warp."""
+
+    def rollout(eager):
+        model = _kinematic_cloth_model(device, kinematic=[0], dim=3)
+        solver = newton.solvers.SolverVBD(model, iterations=4)
+        state, dest, control = model.state(), model.state(), model.control()
+        alt_stream = wp.Stream(device)
+        snapshots = []
+        for step in range(13):
+            if step == 4:
+                # The two user groups each contain adjacent particles.
+                ids = np.arange(model.particle_count, dtype=np.int32).reshape(2, -1)
+                model.particle_color_groups = [wp.array(row, device=device) for row in ids]
+            if step == 7:
+                # Keep the group arrays but change their membership and order.
+                ids = np.arange(model.particle_count, dtype=np.int32)
+                model.particle_color_groups[0].assign(ids[::2])
+                model.particle_color_groups[1].assign(ids[1::2])
+            if step == 8:
+                state.particle_q = wp.clone(state.particle_q)
+                solver.particle_displacements = wp.clone(solver.particle_displacements)
+                model.tri_materials = wp.array(model.tri_materials.numpy() * 0.5, dtype=float, device=device)
+                # Replace one array inside the existing Warp adjacency struct.
+                solver.particle_adjacency.v_adj_tris_offsets = wp.zeros_like(
+                    solver.particle_adjacency.v_adj_tris_offsets
+                )
+            target = control.particle_target_q.numpy()
+            target[0, 2] += 0.001
+            control.particle_target_q.assign(target)
+            dt = 0.001 if step < 10 else 0.002
+            with wp.ScopedStream(alt_stream if step % 2 else wp.get_stream(device)):
+                if eager or step == 11:
+                    with wp.Tape():
+                        solver.step(state, dest, control, None, dt)
+                elif step == 12:
+                    with wp.ScopedCapture(device=device) as capture:
+                        solver.step(state, dest, control, None, dt)
+                    wp.capture_launch(capture.graph)
+                else:
+                    solver.step(state, dest, control, None, dt)
+            for field in (state.particle_q, dest.particle_q, dest.particle_qd, solver.particle_displacements):
+                snapshots.append(field.numpy().copy())
+            state, dest = dest, state
+        return snapshots
+
+    expected = rollout(True)
+    actual = rollout(False)
+    for reference, value in zip(expected, actual, strict=True):
+        np.testing.assert_array_equal(value, reference)
+
+
+add_function_test(TestSolverVBD, "test_elastic_sweep_live_inputs", _elastic_sweep_live_inputs, devices=cuda_devices)
+
+
 def _run_kinematic_steps(model, solver, steps, dt, indices, offset_per_step, control=None):
     """Step with a kernel-written target; return (q_in, target, state_out) of the last step."""
     state_0, state_1 = model.state(), model.state()

@@ -14,7 +14,7 @@ import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
-from ...core.launch import LaunchCache
+from ...core.launch import LaunchCache, _argument_key
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
@@ -1205,6 +1205,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if self.model.soft_mesh_adjacency_device is None:
             raise ValueError("model.soft_mesh_adjacency_device is missing; finalize the model with ModelBuilder.")
         self._particle_color_launches = []
+        self._particle_sweep_graphs = {}
+        self._particle_sweep_step = 0
         self.particle_adjacency = self.model.soft_mesh_adjacency_device
 
         # Self-contact settings (particle_enable_self_contact is set pre-super)
@@ -3588,6 +3590,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.particle_count == 0:
             return
 
+        self._particle_sweep_step += 1
         wp.launch(
             kernel=forward_step,
             inputs=[
@@ -4176,6 +4179,88 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._refresh_body_particle_contact_state(contacts, refresh)
 
+    def _launch_particle_elasticity(self, launch, group, dt, elastic_inputs, world_residual):
+        if self.use_particle_tile_solve:
+            per_block = self._tiled_elasticity_particles_per_block
+            blocks = (group.size + per_block - 1) // per_block
+            block_dim = per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+            kernel = self._tiled_elasticity_kernel
+            dim = blocks * block_dim
+        else:
+            kernel, dim, block_dim = solve_elasticity, group.size, 256
+        launch(
+            kernel,
+            dim=dim,
+            block_dim=block_dim,
+            inputs=[dt, group, *elastic_inputs],
+            outputs=[self.particle_displacements, world_residual],
+            device=self.device,
+        )
+
+    def _publish_particle_color(self, launch, group, pos):
+        launch(
+            apply_unconstrained_color,
+            dim=group.size,
+            inputs=[group, self.pos_prev_collision_detection, self.particle_displacements, pos],
+            device=self.device,
+        )
+
+    def _replay_particle_elasticity(self, dt, elastic_inputs, pos, world_residual):
+        """Replay only the ordered solve/publish launches of an unconstrained color sweep."""
+        device = self.device
+        if (
+            device.runtime.tape is not None
+            or device.is_capturing
+            or device.stream.cuda_stream in (None, 0, 1)
+            or wp.config.verify_cuda
+            or wp.config.print_launches
+            or wp.config.launch_array_access_mode != wp.config.LaunchArrayAccessMode.RELAXED
+        ):
+            return False
+        groups = tuple(self.model.particle_color_groups)
+        if not groups or any(type(group) is not wp.array or not group.size for group in groups):
+            return False
+        args = tuple(
+            map(
+                _argument_key,
+                (dt, *elastic_inputs, self.pos_prev_collision_detection, self.particle_displacements, world_residual),
+            )
+        )
+        if NotImplemented in args:
+            return False
+        kernel = self._tiled_elasticity_kernel
+        block_dim = self._tiled_elasticity_particles_per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+        key = (
+            kernel,
+            kernel.module.load(device, block_dim),
+            apply_unconstrained_color.module.load(device, 256),
+            groups,
+            tuple(group.size for group in groups),
+            block_dim,
+            args,
+        )
+        previous = self._particle_sweep_graphs.get(pos)
+        if previous is None or previous[0] != key:
+            if previous is None and len(self._particle_sweep_graphs) == 2:
+                self._particle_sweep_graphs.pop(next(iter(self._particle_sweep_graphs)))
+            self._particle_sweep_graphs[pos] = (key, self._particle_sweep_step, None)
+            return False
+        _, first_step, graph = previous
+        if graph is None:
+            # Avoid building graphs for one-off bindings or a timestep that changes every step.
+            if first_step == self._particle_sweep_step:
+                return False
+            # All kernels have already run eagerly with these bindings. Record separate nodes so
+            # even adjacent vertices in a caller-supplied color see the preceding color's positions.
+            with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+                for group in groups:
+                    self._launch_particle_elasticity(wp.launch, group, dt, elastic_inputs, world_residual)
+                    self._publish_particle_color(wp.launch, group, pos)
+            graph = capture.graph
+            self._particle_sweep_graphs[pos] = (key, first_step, graph)
+        wp.capture_launch(graph)
+        return True
+
     def _solve_particle_iteration(
         self,
         state_in: State,
@@ -4213,6 +4298,40 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # Zero out forces and hessians
         self.particle_forces.zero_()
         self.particle_hessians.zero_()
+
+        elastic_inputs = (
+            self.particle_q_prev,
+            state_in.particle_q,
+            self.model.particle_mass,
+            self.inertia,
+            self.model.particle_flags,
+            self.model.tri_indices,
+            self.model.tri_poses,
+            self.model.tri_materials,
+            self.model.tri_areas,
+            self.model.edge_indices,
+            self.model.edge_rest_angle,
+            self.model.edge_rest_length,
+            self.model.edge_bending_properties,
+            self.model.tet_indices,
+            self.model.tet_poses,
+            self.model.tet_materials,
+            self.particle_adjacency,
+            self.particle_forces,
+            self.particle_hessians,
+            self.model.particle_world,
+        )
+        if (
+            self.use_particle_tile_solve
+            and self.device.is_cuda
+            and contacts is None
+            and not self.particle_enable_self_contact
+            and not model.attachment_particle_body_count
+            and not model.spring_count
+            and self._replay_particle_elasticity(dt, elastic_inputs, state_in.particle_q, world_residual)
+        ):
+            wp.copy(state_out.particle_q, state_in.particle_q)
+            return
 
         color_count = len(model.particle_color_groups)
         if len(self._particle_color_launches) != color_count:
@@ -4365,90 +4484,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     device=self.device,
                     max_blocks=self.model.device.sm_count,
                 )
-            if self.use_particle_tile_solve:
-                particle_count_in_color = self.model.particle_color_groups[color].size
-                per_block = self._tiled_elasticity_particles_per_block
-                blocks = (particle_count_in_color + per_block - 1) // per_block
-                launch(
-                    kernel=self._tiled_elasticity_kernel,
-                    dim=blocks * per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-                    block_dim=per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-                    inputs=[
-                        dt,
-                        self.model.particle_color_groups[color],
-                        self.particle_q_prev,
-                        state_in.particle_q,
-                        self.model.particle_mass,
-                        self.inertia,
-                        self.model.particle_flags,
-                        self.model.tri_indices,
-                        self.model.tri_poses,
-                        self.model.tri_materials,
-                        self.model.tri_areas,
-                        self.model.edge_indices,
-                        self.model.edge_rest_angle,
-                        self.model.edge_rest_length,
-                        self.model.edge_bending_properties,
-                        self.model.tet_indices,
-                        self.model.tet_poses,
-                        self.model.tet_materials,
-                        self.particle_adjacency,
-                        self.particle_forces,
-                        self.particle_hessians,
-                        self.model.particle_world,
-                    ],
-                    outputs=[
-                        self.particle_displacements,
-                        world_residual,
-                    ],
-                    device=self.device,
-                )
-            else:
-                launch(
-                    kernel=solve_elasticity,
-                    dim=self.model.particle_color_groups[color].size,
-                    inputs=[
-                        dt,
-                        self.model.particle_color_groups[color],
-                        self.particle_q_prev,
-                        state_in.particle_q,
-                        self.model.particle_mass,
-                        self.inertia,
-                        self.model.particle_flags,
-                        self.model.tri_indices,
-                        self.model.tri_poses,
-                        self.model.tri_materials,
-                        self.model.tri_areas,
-                        self.model.edge_indices,
-                        self.model.edge_rest_angle,
-                        self.model.edge_rest_length,
-                        self.model.edge_bending_properties,
-                        self.model.tet_indices,
-                        self.model.tet_poses,
-                        self.model.tet_materials,
-                        self.particle_adjacency,
-                        self.particle_forces,
-                        self.particle_hessians,
-                        self.model.particle_world,
-                    ],
-                    outputs=[
-                        self.particle_displacements,
-                        world_residual,
-                    ],
-                    device=self.device,
-                )
+            group = model.particle_color_groups[color]
+            self._launch_particle_elasticity(launch, group, dt, elastic_inputs, world_residual)
             if self.particle_enable_self_contact or (self.rigid_soft_enable_dat and contacts is not None):
                 self._penetration_free_truncation(state_in, contacts)
             else:
                 # Only this color changed. Publish its positions after the solve so all
                 # same-color neighbors still see the same inputs for this sweep.
-                group = model.particle_color_groups[color]
-                launch(
-                    apply_unconstrained_color,
-                    dim=group.size,
-                    inputs=[group, self.pos_prev_collision_detection, self.particle_displacements, state_in.particle_q],
-                    device=self.device,
-                )
+                self._publish_particle_color(launch, group, state_in.particle_q)
 
         wp.copy(state_out.particle_q, state_in.particle_q)
 

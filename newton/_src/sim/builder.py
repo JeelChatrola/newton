@@ -20,6 +20,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from os import PathLike
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -323,8 +324,15 @@ _REPLICATE_WORLD_COUNT_DEPRECATION_MSG = (
     "ModelBuilder.replicate(world_count=...) is deprecated in Newton 1.8; use copy_count=... instead."
 )
 
+
 # Plain constructors, not wp.transform_identity()/wp.quat_identity(): builtins
 # dispatch through overload resolution and would initialize the Warp runtime at import.
+@lru_cache(maxsize=64)
+def _plane_rotation(normal: bytes) -> wp.quat:
+    """Rotate local +Z onto a plane normal. A transform copies the returned quaternion."""
+    return quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3.from_buffer_copy(normal), 0.0)
+
+
 _IDENTITY_TRANSFORM = np.asarray(wp.transformf((0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)), dtype=np.float32)
 _IDENTITY_ROTATION = np.asarray(wp.quatf(0.0, 0.0, 0.0, 1.0), dtype=np.float32)
 
@@ -586,6 +594,9 @@ def _build_joint_ancestor(
     joint_children = np.asarray(joint_child, dtype=np.int32)
     joint_articulations = np.asarray(joint_articulation, dtype=np.int32)
     joint_indices = np.arange(len(joint_parents), dtype=np.int32)
+    parent_joint = np.full(len(joint_parents), -1, dtype=np.int32)
+    if not np.any(joint_parents >= 0):
+        return parent_joint
     max_child = int(np.max(joint_children, initial=-1))
 
     body_joint = np.full(max_child + 1, -1, dtype=np.int32)
@@ -595,7 +606,6 @@ def _build_joint_ancestor(
     tree_joint = valid_child & (joint_articulations >= 0)
     body_joint[joint_children[tree_joint]] = joint_indices[tree_joint]
 
-    parent_joint = np.full(len(joint_parents), -1, dtype=np.int32)
     has_parent = (joint_parents >= 0) & (joint_parents <= max_child)
     parent_joint[has_parent] = body_joint[joint_parents[has_parent]]
 
@@ -2021,6 +2031,9 @@ class ModelBuilder:
             """Build an attribute array when every entry is the default value."""
             if self.dtype is str:
                 return [self.default] * count
+
+            if count == 0:
+                return wp.empty(0, dtype=self.dtype, requires_grad=requires_grad, device=device)
 
             if isinstance(self.default, (list, tuple, np.ndarray)):
                 arr = [self.default] * count
@@ -10630,7 +10643,7 @@ class ModelBuilder:
             pos = -d_normalized * normal
             # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
             # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
-            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
+            rot = _plane_rotation(bytes(wp.vec3(*normal)))
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -15257,42 +15270,47 @@ class ModelBuilder:
         collision_flags_mask = ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES
         shapes_with_bad_gap = []
         with self._raw_array_access():
-            colliding = (np.asarray(self.shape_flags, dtype=np.int32) & int(collision_flags_mask)) != 0
-            if np.any(colliding):
-                # Validate resolved builder arrays so imported and directly authored materials share the same checks.
-                for name in (
-                    "shape_material_ke",
-                    "shape_material_kd",
-                    "shape_material_kf",
-                    "shape_material_ka",
-                    "shape_material_mu",
-                    "shape_material_restitution",
-                    "shape_material_mu_torsional",
-                    "shape_material_mu_rolling",
-                    "shape_material_kh",
-                ):
-                    values = np.asarray(getattr(self, name))
-                    invalid = colliding & ~np.isfinite(values)
-                    if np.any(invalid):
-                        idx = int(np.flatnonzero(invalid)[0])
-                        label = self.shape_label[idx] or f"shape_{idx}"
-                        raise ValueError(
-                            f"Invalid {name} for shape {idx} ('{label}'): expected a finite value, got {values[idx]}."
-                        )
-            shape_flags = _list_for_iteration(self.shape_flags)
+            flags = np.asarray(self.shape_flags, dtype=np.int32)
+            colliding = (flags & int(collision_flags_mask)) != 0
+            if not np.any(colliding):
+                return True
+            # Validate resolved builder arrays so imported and directly authored materials share the same checks.
+            for name in (
+                "shape_material_ke",
+                "shape_material_kd",
+                "shape_material_kf",
+                "shape_material_ka",
+                "shape_material_mu",
+                "shape_material_restitution",
+                "shape_material_mu_torsional",
+                "shape_material_mu_rolling",
+                "shape_material_kh",
+            ):
+                values = np.asarray(getattr(self, name))
+                invalid = colliding & ~np.isfinite(values)
+                if np.any(invalid):
+                    idx = int(np.flatnonzero(invalid)[0])
+                    label = self.shape_label[idx] or f"shape_{idx}"
+                    raise ValueError(
+                        f"Invalid {name} for shape {idx} ('{label}'): expected a finite value, got {values[idx]}."
+                    )
+            hydro_flags = int(ShapeFlags.COLLIDE_SHAPES | ShapeFlags.HYDROELASTIC)
+            hydro_colliding = (flags & hydro_flags) == hydro_flags
+            gaps = np.asarray(self.shape_gap)
+            bad_gaps = np.zeros_like(colliding)
+            bad_gaps[colliding] = gaps[colliding] < 0.0
+            check_shapes = np.flatnonzero(hydro_colliding | bad_gaps)
+            if not check_shapes.size:
+                return True
             shape_margin = _list_for_iteration(self.shape_margin)
             shape_gap = _list_for_iteration(self.shape_gap)
 
-        for i in range(self.shape_count):
-            # Skip shapes that don't participate in any collisions (e.g., sites, visual-only)
-            if not (shape_flags[i] & collision_flags_mask):
-                continue
+        for i in check_shapes.tolist():
             margin = shape_margin[i]
             gap = shape_gap[i]
             sdf_padding = self.shape_sdf_padding[i]
             if (
-                shape_flags[i] & ShapeFlags.HYDROELASTIC
-                and shape_flags[i] & ShapeFlags.COLLIDE_SHAPES
+                hydro_colliding[i]
                 and sdf_padding is not None
                 and sdf_padding < margin + gap
                 and not math.isclose(sdf_padding, margin + gap, rel_tol=1.0e-9, abs_tol=1.0e-12)
@@ -15301,11 +15319,7 @@ class ModelBuilder:
                     f"Hydroelastic shape {i} requires sdf_padding >= margin + gap "
                     f"({margin + gap:.6g}), got {sdf_padding:.6g}."
                 )
-            if (
-                shape_flags[i] & ShapeFlags.HYDROELASTIC
-                and shape_flags[i] & ShapeFlags.COLLIDE_SHAPES
-                and self.shape_type[i] in (GeoType.MESH, GeoType.CONVEX_MESH)
-            ):
+            if hydro_colliding[i] and self.shape_type[i] in (GeoType.MESH, GeoType.CONVEX_MESH):
                 shape_src = self.shape_source[i]
                 mesh_sdf = getattr(shape_src, "sdf", None) if shape_src is not None else None
                 if mesh_sdf is not None:
@@ -15821,76 +15835,25 @@ class ModelBuilder:
             ),
         ]
 
-        def build_entity_start_array(
-            entity_count: int, entity_world: list[int], world_entity_start: list[int], name: str
-        ):
-            # Ensure that entity_world has length equal to entity_count
-            if len(entity_world) != entity_count:
+        for world_start, total_count, entity_world, name in world_entity_start_arrays:
+            if len(entity_world) != total_count:
                 raise ValueError(
-                    f"World array for {name}s has incorrect length: expected {entity_count}, found {len(entity_world)}."
+                    f"World array for {name}s has incorrect length: expected {total_count}, found {len(entity_world)}."
                 )
+            if not total_count:
+                world_start[:] = [0] * (self.world_count + 2)
+                continue
 
-            # Initialize world_entity_start with zeros
-            world_entity_start.clear()
-            world_entity_start.extend([0] * (self.world_count + 2))
-
-            # Count global entities at the front of the entity_world array
-            front_global_entity_count = 0
-            for w in entity_world:
-                if w == -1:
-                    front_global_entity_count += 1
-                else:
-                    break
-            world_entity_start[0] = front_global_entity_count
-
-            # Compute per-world cumulative counts
-            entity_world_np = np.asarray(entity_world, dtype=np.int32)
-            world_counts = np.bincount(entity_world_np[entity_world_np >= 0], minlength=self.world_count)
-            for w in range(self.world_count):
-                world_entity_start[w + 1] = world_entity_start[w] + int(world_counts[w])
-
-            # Set the last element to the total entity counts over all worlds in the model
-            world_entity_start[-1] = entity_count
-
-        # Check that all world offset indices are cumulative and match counts
-        for world_start_array, total_count, entity_world_array, name in world_entity_start_arrays:
-            # First build the start lists by appending tail-end global and total entity counts
-            build_entity_start_array(total_count, entity_world_array, world_start_array, name)
-
-            # Ensure the world_start array has length world_count + 2 (for global entities at start/end)
-            expected_length = self.world_count + 2
-            if len(world_start_array) != expected_length:
-                raise ValueError(
-                    f"World start indices for {name}s have incorrect length: "
-                    f"expected {expected_length}, found {len(world_start_array)}."
-                )
-
-            # Ensure that per-world start indices are non-decreasing and compute sum of per-world counts
-            sum_of_counts = world_start_array[0]
-            for w in range(self.world_count + 1):
-                start_idx = world_start_array[w]
-                end_idx = world_start_array[w + 1]
-                count = end_idx - start_idx
-                if count < 0:
-                    raise ValueError(
-                        f"Invalid world start indices for {name}s: world {w} has negative count ({count}). "
-                        f"Start index: {start_idx}, end index: {end_idx}."
-                    )
-                sum_of_counts += count
-
-            # Ensure the sum of per-world counts equals the total count
-            if sum_of_counts != total_count:
-                raise ValueError(
-                    f"Sum of per-world {name} counts does not equal total count: "
-                    f"expected {total_count}, found {sum_of_counts}."
-                )
-
-            # Ensure that the last entry equals the total count
-            if world_start_array[-1] != total_count:
-                raise ValueError(
-                    f"World start indices for {name}s do not match total count: "
-                    f"expected final index {total_count}, found {world_start_array[-1]}."
-                )
+            # Leading and trailing globals share world -1; only the leading ones
+            # precede the per-world counts in this prefix sum.
+            worlds = np.asarray(entity_world, dtype=np.int32)
+            front = 0
+            if worlds[0] == -1:
+                non_global = np.flatnonzero(worlds != -1)
+                front = int(non_global[0]) if non_global.size else total_count
+            counts = np.bincount(worlds[worlds >= 0], minlength=self.world_count)
+            ends = np.cumsum(counts[: self.world_count]) + front
+            world_start[:] = [front, *ends.tolist(), total_count]
 
         # List of world starts of joints spaces, i.e. coords/DOFs/constraints
         world_joint_space_start_arrays = [
@@ -15899,58 +15862,27 @@ class ModelBuilder:
             (self.joint_constraint_world_start, self.joint_cts_start, self.joint_constraint_count, "joint constraint"),
         ]
 
-        def build_joint_space_start_array(
-            space_count: int, joint_space_start: list[int], world_space_start: list[int], name: str
-        ):
-            # Ensure that joint_space_start has length equal to self.joint_count
-            if len(joint_space_start) != self.joint_count:
+        joint_starts = np.asarray(self.joint_world_start, dtype=np.intp)
+        for world_start, space_start, total_count, name in world_joint_space_start_arrays:
+            if len(space_start) != self.joint_count:
                 raise ValueError(
                     f"Joint start array for {name}s has incorrect length: "
-                    f"expected {self.joint_count}, found {len(joint_space_start)}."
+                    f"expected {self.joint_count}, found {len(space_start)}."
                 )
-
-            # Joints are ordered by world, so the coordinates of a world start at its first joint
-            joint_space_start_ext = np.array([*joint_space_start, space_count], dtype=np.int64)
-            world_space_start[:] = joint_space_start_ext[self.joint_world_start].tolist()
-
-        # Check that all world offset indices are cumulative and match counts
-        for world_start_array, space_start_array, total_count, name in world_joint_space_start_arrays:
-            # First finalize the start array by appending tail-end global and total entity counts
-            build_joint_space_start_array(total_count, space_start_array, world_start_array, name)
-
-            # Ensure the world_start array has length world_count + 2 (for global entities at start/end)
-            expected_length = self.world_count + 2
-            if len(world_start_array) != expected_length:
+            # The coordinates of a world begin at its first joint. Empty worlds
+            # after the last joint use the total count sentinel.
+            offsets = np.empty(self.joint_count + 1, dtype=np.int64)
+            offsets[:-1] = space_start
+            offsets[-1] = total_count
+            starts = offsets[joint_starts]
+            world_start[:] = starts.tolist()
+            decreases = np.flatnonzero(starts[1:] < starts[:-1])
+            if decreases.size:
+                w = int(decreases[0])
+                start, end = world_start[w : w + 2]
                 raise ValueError(
-                    f"World start indices for {name}s have incorrect length: "
-                    f"expected {expected_length}, found {len(world_start_array)}."
-                )
-
-            # Ensure that per-world start indices are non-decreasing and compute sum of per-world counts
-            sum_of_counts = world_start_array[0]
-            for w in range(self.world_count + 1):
-                start_idx = world_start_array[w]
-                end_idx = world_start_array[w + 1]
-                count = end_idx - start_idx
-                if count < 0:
-                    raise ValueError(
-                        f"Invalid world start indices for {name}s: world {w} has negative count ({count}). "
-                        f"Start index: {start_idx}, end index: {end_idx}."
-                    )
-                sum_of_counts += count
-
-            # Ensure the sum of per-world counts equals the total count
-            if sum_of_counts != total_count:
-                raise ValueError(
-                    f"Sum of per-world {name} counts does not equal total count: "
-                    f"expected {total_count}, found {sum_of_counts}."
-                )
-
-            # Ensure that the last entry equals the total count
-            if world_start_array[-1] != total_count:
-                raise ValueError(
-                    f"World start indices for {name}s do not match total count: "
-                    f"expected final index {total_count}, found {world_start_array[-1]}."
+                    f"Invalid world start indices for {name}s: world {w} has negative count ({end - start}). "
+                    f"Start index: {start}, end index: {end}."
                 )
 
     def add_deformable_visual_mesh(
@@ -16713,25 +16645,6 @@ class ModelBuilder:
             m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
             m.body_shapes = self.body_shapes
 
-            def _shape_requests_planar_sdf(shape_idx: int) -> bool:
-                """Whether a shape needs texture SDF data for planar-faced contact."""
-                sflags = int(shape_flags_arr[shape_idx])
-                if not (sflags & ShapeFlags.COLLIDE_SHAPES):
-                    return False
-                stype = int(shape_type_arr[shape_idx])
-                if stype in (GeoType.MESH, GeoType.CONVEX_MESH):
-                    src = self.shape_source[shape_idx]
-                    return src is not None and (
-                        getattr(src, "sdf", None) is not None
-                        or self.shape_sdf_max_resolution[shape_idx] is not None
-                        or self.shape_sdf_target_voxel_size[shape_idx] is not None
-                    )
-                return stype == GeoType.BOX and (
-                    self.shape_sdf_max_resolution[shape_idx] is not None
-                    or self.shape_sdf_target_voxel_size[shape_idx] is not None
-                    or bool(sflags & ShapeFlags.HYDROELASTIC)
-                )
-
             generated_shape_sources = list(self.shape_source)
             deduplicated_convex_sources = {}
             for shape_idx in np.flatnonzero(shape_type_arr == GeoType.CONVEX_MESH).tolist():
@@ -16746,33 +16659,41 @@ class ModelBuilder:
                 deduplicated_convex_sources[source_identity] = deduplicated_source
                 generated_shape_sources[shape_idx] = deduplicated_source
             generated_sdf_edge_meshes = []
-            unit_box_edge_mesh = None
-            colliding_box_indices = np.flatnonzero(
-                (shape_type_arr == GeoType.BOX) & ((shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0)
+            collide_shapes = (shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0
+            hydro_collidable_mask = ((shape_flags_arr & ShapeFlags.HYDROELASTIC) != 0) & collide_shapes
+            sdf_resolution_set = np.fromiter(
+                (
+                    resolution is not None or voxel_size is not None
+                    for resolution, voxel_size in zip(
+                        self.shape_sdf_max_resolution, self.shape_sdf_target_voxel_size, strict=True
+                    )
+                ),
+                dtype=bool,
+                count=n_shapes,
             )
-            for shape_idx in colliding_box_indices.tolist():
-                if _shape_requests_planar_sdf(shape_idx):
-                    if unit_box_edge_mesh is None:
-                        # The edge mesh is intentionally unscaled; per-shape box
-                        # half-extents are still applied through shape_scale.
-                        unit_box_edge_mesh = Mesh.create_box(
-                            1.0,
-                            1.0,
-                            1.0,
-                            duplicate_vertices=False,
-                            compute_normals=False,
-                            compute_uvs=False,
-                            compute_inertia=False,
-                        )
-                        unit_box_edge_mesh._build_collision_edges(
-                            lower_angle_threshold_rad=1.0e-6,
-                            upper_angle_threshold_rad=math.pi,
-                            enable_box_absorption=False,
-                            half_normal=0.0,
-                            half_lateral=0.0,
-                        )
-                        generated_sdf_edge_meshes.append(unit_box_edge_mesh)
-                    generated_shape_sources[shape_idx] = unit_box_edge_mesh
+            box_sdf = (shape_type_arr == GeoType.BOX) & (sdf_resolution_set | hydro_collidable_mask)
+            planar_boxes = np.flatnonzero(box_sdf & collide_shapes).tolist()
+            if planar_boxes:
+                # Kernels apply each box's half-extents to this shared unscaled mesh.
+                unit_box_edge_mesh = Mesh.create_box(
+                    1.0,
+                    1.0,
+                    1.0,
+                    duplicate_vertices=False,
+                    compute_normals=False,
+                    compute_uvs=False,
+                    compute_inertia=False,
+                )
+                unit_box_edge_mesh._build_collision_edges(
+                    lower_angle_threshold_rad=1.0e-6,
+                    upper_angle_threshold_rad=math.pi,
+                    enable_box_absorption=False,
+                    half_normal=0.0,
+                    half_lateral=0.0,
+                )
+                generated_sdf_edge_meshes.append(unit_box_edge_mesh)
+                for i in planar_boxes:
+                    generated_shape_sources[i] = unit_box_edge_mesh
 
             # build array of ids for geometry sources (meshes, sdfs, heightfields)
             geo_sources = np.zeros(n_shapes, dtype=np.uint64)
@@ -16978,7 +16899,9 @@ class ModelBuilder:
             )
             m._generated_sdf_edge_meshes = generated_sdf_edge_meshes
             m.gaussians_count = len(gaussians)
-            m.gaussians_data = wp.array(gaussians, dtype=Gaussian.Data)
+            m.gaussians_data = (
+                wp.array(gaussians, dtype=Gaussian.Data) if gaussians else wp.empty(0, dtype=Gaussian.Data)
+            )
             m.shape_scale = warp_array_from_values(self.shape_scale, dtype=wp.vec3, requires_grad=requires_grad)
             m.shape_is_solid = wp.array(self.shape_is_solid, dtype=wp.bool)
             m.shape_margin = wp.array(self.shape_margin, dtype=wp.float32, requires_grad=requires_grad)
@@ -17107,27 +17030,18 @@ class ModelBuilder:
             is_gpu = current_device.is_cuda
 
             collidable_sdf_mask = (shape_flags_arr & (ShapeFlags.COLLIDE_SHAPES | ShapeFlags.COLLIDE_PARTICLES)) != 0
-            hydro_collidable_mask = ((shape_flags_arr & ShapeFlags.HYDROELASTIC) != 0) & (
-                (shape_flags_arr & ShapeFlags.COLLIDE_SHAPES) != 0
-            )
             has_mesh_sdf = any(
                 self.shape_source[idx] is not None and getattr(self.shape_source[idx], "sdf", None) is not None
                 for idx in collidable_mesh_indices.tolist()
             )
             # Catch meshes whose SDF is still deferred (built during finalize) so
             # the CPU-runs-into-build_sdf path also raises here, not deeper down.
-            collidable_box_sdf_indices = np.flatnonzero(collidable_sdf_mask & (shape_type_arr == GeoType.BOX))
             has_deferred_mesh_sdf = any(
                 generated_shape_sources[idx] is not None
                 and getattr(generated_shape_sources[idx], "sdf", None) is None
-                and (
-                    self.shape_sdf_max_resolution[idx] is not None or self.shape_sdf_target_voxel_size[idx] is not None
-                )
+                and sdf_resolution_set[idx]
                 for idx in collidable_mesh_indices.tolist()
-            ) or any(
-                self.shape_sdf_max_resolution[idx] is not None or self.shape_sdf_target_voxel_size[idx] is not None
-                for idx in collidable_box_sdf_indices.tolist()
-            )
+            ) or bool(np.any(collidable_sdf_mask & box_sdf))
             has_hydroelastic_shapes = bool(np.any(hydro_collidable_mask))
             if (has_mesh_sdf or has_deferred_mesh_sdf or has_hydroelastic_shapes) and not is_gpu:
                 raise ValueError(
@@ -17170,11 +17084,11 @@ class ModelBuilder:
                 & (
                     (shape_type_arr == GeoType.MESH)
                     | (shape_type_arr == GeoType.CONVEX_MESH)
-                    | (shape_type_arr == GeoType.BOX)
+                    | box_sdf
                     | hydro_collidable_mask
                 )
-            )
-            for i in sdf_candidate_indices.tolist():
+            ).tolist()
+            for i in sdf_candidate_indices:
                 shape_type = int(shape_type_arr[i])
                 shape_src = self.shape_source[i]
                 shape_flags = int(shape_flags_arr[i])
@@ -17421,7 +17335,7 @@ class ModelBuilder:
             m._texture_sdf_data = (
                 wp.array(compact_texture_sdf_data, dtype=TextureSDFData, device=device)
                 if compact_texture_sdf_data
-                else wp.array([], dtype=TextureSDFData, device=device)
+                else wp.empty(0, dtype=TextureSDFData, device=device)
             )
             m._texture_sdf_coarse_textures = compact_texture_sdf_coarse_textures
             m._texture_sdf_subgrid_textures = compact_texture_sdf_subgrid_textures
@@ -17439,7 +17353,7 @@ class ModelBuilder:
                     NewtonWarning,
                     stacklevel=3,
                 )
-            from ..utils.heightfield import HeightfieldData, create_empty_heightfield_data  # noqa: PLC0415
+            from ..utils.heightfield import HeightfieldData  # noqa: PLC0415
 
             compact_heightfield_data = []
             elevation_chunks = []
@@ -17479,7 +17393,7 @@ class ModelBuilder:
             m.heightfield_data = (
                 wp.array(compact_heightfield_data, dtype=HeightfieldData, device=device)
                 if compact_heightfield_data
-                else wp.array([create_empty_heightfield_data()], dtype=HeightfieldData, device=device)
+                else wp.zeros(1, dtype=HeightfieldData, device=device)
             )
             m.heightfield_elevations = (
                 wp.array(np.concatenate(elevation_chunks), dtype=wp.float32, device=device)
@@ -17499,7 +17413,7 @@ class ModelBuilder:
             edge_offset = 0
             edge_cache = {}  # mesh python id → (start, count)
 
-            if n_shapes > 0:
+            if any(source is not None for source in generated_shape_sources):
                 edge_candidate_indices = np.flatnonzero(
                     (
                         (shape_type_arr == GeoType.MESH)
@@ -17882,28 +17796,18 @@ class ModelBuilder:
             m.joint_limit_kd = wp.array(self.joint_limit_kd, dtype=wp.float32, requires_grad=requires_grad)
             m.joint_enabled = wp.array(self.joint_enabled, dtype=wp.bool)
 
-            # 'close' the start index arrays with a sentinel value
-            joint_q_start = copy.copy(self.joint_q_start)
-            joint_q_start.append(self.joint_coord_count)
-            joint_qd_start = copy.copy(self.joint_qd_start)
-            joint_qd_start.append(self.joint_dof_count)
-            articulation_start = copy.copy(self.articulation_start)
-            articulation_start.append(self.joint_count)
-            articulation_end = copy.copy(self.articulation_end)
+            # Close the start arrays with their total counts. Keep the host
+            # offsets for the articulation bounds and the scheduling tables below.
+            joint_q_start = [*self.joint_q_start, self.joint_coord_count]
+            joint_qd_start = np.asarray([*self.joint_qd_start, self.joint_dof_count], dtype=np.int64)
+            articulation_start = np.asarray([*self.articulation_start, self.joint_count], dtype=np.int64)
+            articulation_end = np.asarray(self.articulation_end, dtype=np.int64)
 
-            # Compute max joints and dofs per articulation for IK/Jacobian kernel launches
-            max_joints_per_articulation = 0
-            max_dofs_per_articulation = 0
-            for art_idx in range(len(self.articulation_start)):
-                joint_start = articulation_start[art_idx]
-                joint_end = articulation_end[art_idx]
-                num_joints = joint_end - joint_start
-                max_joints_per_articulation = max(max_joints_per_articulation, num_joints)
-                # Compute dofs for this articulation
-                dof_start = joint_qd_start[joint_start]
-                dof_end = joint_qd_start[joint_end]
-                num_dofs = dof_end - dof_start
-                max_dofs_per_articulation = max(max_dofs_per_articulation, num_dofs)
+            starts = articulation_start[:-1]
+            max_joints_per_articulation = int(np.max(articulation_end - starts, initial=0))
+            max_dofs_per_articulation = int(
+                np.max(joint_qd_start[articulation_end] - joint_qd_start[starts], initial=0)
+            )
 
             m.joint_q_start = wp.array(joint_q_start, dtype=wp.int32)
             m.joint_qd_start = wp.array(joint_qd_start, dtype=wp.int32)

@@ -1002,7 +1002,7 @@ class TestSensorCamera(unittest.TestCase):
 
     def test_world_indices_decouple_views_from_worlds(self) -> None:
         """Verify multiple views can render one shared world from different poses."""
-        width, height = 8, 6
+        width, height = 69, 51
         # One world (sphere at z=-2) but three views, all rendering world 0.
         model, camera = self._build_sphere_scene()
         state = model.state()
@@ -1018,9 +1018,15 @@ class TestSensorCamera(unittest.TestCase):
 
         depth = camera.allocate_image_depth(3, width, height)
         self.assertEqual(depth.shape, (3, height, width))
+        camera.default_render_config.render_order = SensorCamera.RenderOrder.TILED
         camera.update(state, camera_transforms, rays, depth_image=depth, world_indices=world_indices)
 
         d = depth.numpy()
+        # Partial tiles and worker boundaries must give the same pixels as rendering one view at a time.
+        for view in range(3):
+            single = camera.allocate_image_depth(1, width, height)
+            camera.update(state, camera_transforms[view : view + 1], rays, depth_image=single)
+            np.testing.assert_array_equal(d[view], single.numpy()[0])
         center = (height // 2, width // 2)
         self.assertTrue(all(float(d[v][center]) > 0.0 for v in range(3)))
         # The closer camera measures a smaller hit distance.

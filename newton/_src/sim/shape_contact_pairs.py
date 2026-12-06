@@ -85,11 +85,25 @@ class _ShapeContactPairs:
         counts = np.zeros(self.world_count + 1, dtype=np.int64)
         if not len(indices):
             return counts
-        categories = np.zeros(len(self.shape_body), dtype=np.int32) if categories is None else categories
-        weights = np.ones((1, 1), dtype=np.int64) if weights is None else weights
-
         bodies = self.shape_body[indices]
         body_values, body_sizes = np.unique(bodies, return_counts=True)
+        if categories is None and weights is None and len(body_values) == len(indices):
+            # With one active shape per body and one positive collision group,
+            # each local shape pairs with its world and with every global shape.
+            group = self.shape_group[indices[0]]
+            worlds = self.shape_world[indices]
+            if group > 0 and np.all(self.shape_group[indices] == group) and worlds.max() < self.world_count:
+                slots = worlds.astype(np.int64) + 1
+                sizes = np.bincount(slots, minlength=len(counts))
+                counts = sizes * (sizes - 1) // 2
+                counts[1:] += sizes[1:] * sizes[0]
+                if self.filter_pairs.size:
+                    first, second = self._active_filters(active)
+                    np.subtract.at(counts, np.maximum(self.shape_world[first], self.shape_world[second]) + 1, 1)
+                return counts
+
+        categories = np.zeros(len(self.shape_body), dtype=np.int32) if categories is None else categories
+        weights = np.ones((1, 1), dtype=np.int64) if weights is None else weights
         repeated = np.isin(bodies, body_values[body_sizes > 1])
         # Owner zero counts all shapes; other owners subtract same-body pairs.
         indices = np.concatenate((indices, indices[repeated]))

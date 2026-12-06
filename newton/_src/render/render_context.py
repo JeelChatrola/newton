@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Literal
 
@@ -11,6 +13,7 @@ import numpy as np
 import warp as wp
 
 from ..core import Axis
+from ..core.launch import launch_cached
 from ..geometry import GeoType, Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..sim import Model, State
@@ -63,6 +66,23 @@ def _render_types(shape_types: np.ndarray) -> np.ndarray:
     return np.where(as_mesh, int(GeoType.MESH), shape_types).astype(np.int32)
 
 
+def _disjoint_cpu_outputs(inputs, outputs):
+    """Check for overlapping CPU buffers before distributing pixels among workers."""
+    read_arrays = [arg for arg in inputs if isinstance(arg, wp.array)]
+    if any(not array.is_contiguous for array in read_arrays):
+        return False
+    ranges = [(array.ptr, array.ptr + array.capacity) for array in read_arrays if array.ptr]
+    for image in outputs:
+        if image is not None:
+            if not image.ptr:
+                return False
+            start, end = image.ptr, image.ptr + image.capacity
+            if any(start < hi and lo < end for lo, hi in ranges):
+                return False
+            ranges.append((start, end))
+    return True
+
+
 class RenderContext:
     DEFAULT_CLEAR_DATA = ClearData()
     DEFAULT_RENDER_CONFIG = RenderConfig()
@@ -97,6 +117,10 @@ class RenderContext:
         self._render_state = RenderState()
 
         self._kernel_cache: dict[tuple, wp.Kernel] = {}
+        self._render_command = None
+        self._output_views = (None, ())
+        self._normalized_config = (None, None)
+        self._plane_view = (None, None)
 
         self._triangle_mesh: wp.Mesh | None = None
         self._triangle_mesh_group_roots: wp.array[wp.int32] = wp.full(
@@ -635,21 +659,27 @@ class RenderContext:
 
             total_pixels = view_count * width * height
 
-            # Reshaping output images to one dimension, slightly improves performance in the Kernel.
-            if color_image is not None:
-                color_image = color_image.reshape(total_pixels)
-            if depth_image is not None:
-                depth_image = depth_image.reshape(total_pixels)
-            if forward_depth_image is not None:
-                forward_depth_image = forward_depth_image.reshape(total_pixels)
-            if shape_index_image is not None:
-                shape_index_image = shape_index_image.reshape(total_pixels)
-            if normal_image is not None:
-                normal_image = normal_image.reshape(total_pixels)
-            if albedo_image is not None:
-                albedo_image = albedo_image.reshape(total_pixels)
-            if hdr_color_image is not None:
-                hdr_color_image = hdr_color_image.reshape(total_pixels)
+            images = (
+                color_image,
+                depth_image,
+                forward_depth_image,
+                shape_index_image,
+                normal_image,
+                albedo_image,
+                hdr_color_image,
+            )
+            # Keep at most the last frame's views. A tape needs freshly linked gradient views.
+            reuse_views = (
+                self.device.is_cuda
+                and self.device.runtime.tape is None
+                and all(image is None or (type(image) is wp.array and image.grad is None) for image in images)
+            )
+            output_key = (total_pixels, images) if reuse_views else None
+            if reuse_views and output_key == self._output_views[0]:
+                outputs = self._output_views[1]
+            else:
+                outputs = tuple(image.reshape(total_pixels) if image is not None else None for image in images)
+                self._output_views = (output_key, outputs) if reuse_views else (None, ())
 
             # Key the cache on the value tuple itself (dict hashes AND compares by
             # equality), so two configs that merely share a hash cannot collide onto
@@ -659,7 +689,10 @@ class RenderContext:
             # snapshots the mutable config so a later mutation cannot alter a stored
             # key (state/clear_data are snapshotted the same way on insert).
             # OptiX pipelines are cached on the shapes they trace, so a rebuild releases them.
-            key_config = replace(config, block_dim=0)
+            last_config, key_config = self._normalized_config
+            if last_config != config:
+                key_config = replace(config, block_dim=0)
+                self._normalized_config = (replace(config), key_config)
             cache = self._kernel_cache if optix is None else optix.pipelines
             render_kernel = cache.get((key_config, self._render_state, clear_data))
             if render_kernel is None:
@@ -683,81 +716,129 @@ class RenderContext:
 
             self._gather_variant_render_data()
             if optix is None:
-                launch, launch_options = wp.launch, {"device": self.device, "block_dim": config.block_dim}
+                shape_groups = model.bvh_shapes_group_roots
             else:
+                planes = optix.world_planes
+                if self._plane_view[0] is not planes:
+                    self._plane_view = (planes, planes.flatten())
+                shape_groups = self._plane_view[1]
+            inputs = [
+                # Model and config
+                view_count,
+                model.world_count,
+                self.light_count,
+                width,
+                height,
+                # Camera
+                camera_rays,
+                camera_transforms,
+                world_indices,
+                int(sample_count),
+                view_ray_bundle,
+                view_pinhole,
+                view_clip,
+                # Shape BVH
+                model.bvh_shape_count_enabled if optix is None else 0,
+                optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
+                shape_groups,
+                # Shapes
+                model._bvh_shape_active_leaves if optix is None else None,
+                self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
+                model.shape_scale,
+                model.shape_color,
+                model.bvh_shape_world_transforms if optix is None else optix.shape_world_transforms,
+                model.shape_source_ptr,
+                self._shape_texture_ids,
+                self._shape_mesh_data_ids,
+                # Particle BVH
+                particle_count,
+                model.bvh_particles.id if model.bvh_particles is not None else 0,
+                model.bvh_particles_group_roots,
+                # Particles
+                state.particle_q if has_particles else None,
+                model.particle_radius if has_particles else None,
+                self._topology_particle_mask if has_particles else None,
+                # Triangle Mesh
+                self._triangle_mesh.id if self._triangle_mesh is not None else 0,
+                self._triangle_mesh_group_roots,
+                self._get_triangle_colors(),
+                self._triangle_mesh_uvs,
+                self._triangle_mesh_texture_ids,
+                # Meshes
+                self._mesh_data,
+                # Gaussians
+                model.gaussians_data,
+                # Textures
+                self._texture_data,
+                # Lights
+                self._lights_active,
+                self._lights_type,
+                self._lights_cast_shadow,
+                self._lights_position,
+                self._lights_orientation,
+                self._lights_color,
+                self._ambient_lighting,
+            ]
+            dim = view_count * pixels_per_view
+            if optix is not None:
                 from ..geometry.optix import wo  # noqa: PLC0415
 
-                launch, launch_options = wo.launch, {}
-            launch(
-                render_kernel,
-                dim=(view_count * pixels_per_view),
-                inputs=[
-                    # Model and config
-                    view_count,
-                    model.world_count,
-                    self.light_count,
-                    width,
-                    height,
-                    # Camera
-                    camera_rays,
-                    camera_transforms,
-                    world_indices,
-                    int(sample_count),
-                    view_ray_bundle,
-                    view_pinhole,
-                    view_clip,
-                    # Shape BVH
-                    model.bvh_shape_count_enabled if optix is None else 0,
-                    optix.id if optix is not None else (model.bvh_shapes.id if model.bvh_shapes is not None else 0),
-                    model.bvh_shapes_group_roots if optix is None else optix.world_planes.flatten(),
-                    # Shapes
-                    model._bvh_shape_active_leaves if optix is None else None,
-                    self._get_shape_render_type(),  # HFIELD and CONVEX_MESH remapped to MESH
-                    model.shape_scale,
-                    model.shape_color,
-                    model.bvh_shape_world_transforms if optix is None else optix.shape_world_transforms,
-                    model.shape_source_ptr,
-                    self._shape_texture_ids,
-                    self._shape_mesh_data_ids,
-                    # Particle BVH
-                    particle_count,
-                    model.bvh_particles.id if model.bvh_particles is not None else 0,
-                    model.bvh_particles_group_roots,
-                    # Particles
-                    state.particle_q if has_particles else None,
-                    model.particle_radius if has_particles else None,
-                    self._topology_particle_mask if has_particles else None,
-                    # Triangle Mesh
-                    self._triangle_mesh.id if self._triangle_mesh is not None else 0,
-                    self._triangle_mesh_group_roots,
-                    self._get_triangle_colors(),
-                    self._triangle_mesh_uvs,
-                    self._triangle_mesh_texture_ids,
-                    # Meshes
-                    self._mesh_data,
-                    # Gaussians
-                    model.gaussians_data,
-                    # Textures
-                    self._texture_data,
-                    # Lights
-                    self._lights_active,
-                    self._lights_type,
-                    self._lights_cast_shadow,
-                    self._lights_position,
-                    self._lights_orientation,
-                    self._lights_color,
-                    self._ambient_lighting,
-                    # Outputs
-                    color_image,
-                    depth_image,
-                    forward_depth_image,
-                    shape_index_image,
-                    normal_image,
-                    albedo_image,
-                    hdr_color_image,
-                ],
-                **launch_options,
+                wo.launch(render_kernel, dim=dim, inputs=[0, *inputs, *outputs])
+            elif self.device.is_cuda and not self.device.is_capturing:
+                self._render_command = launch_cached(
+                    self._render_command,
+                    render_kernel,
+                    dim=dim,
+                    inputs=[0, *inputs, *outputs],
+                    device=self.device,
+                    block_dim=config.block_dim,
+                )
+            elif self.device.is_cpu:
+                self._render_cpu(render_kernel, dim, inputs, outputs, config.block_dim)
+            else:
+                wp.launch(
+                    render_kernel,
+                    dim=dim,
+                    inputs=[0, *inputs, *outputs],
+                    device=self.device,
+                    block_dim=config.block_dim,
+                )
+
+    def _render_cpu(self, kernel, dim, inputs, outputs, block_dim):
+        # CPU Warp launches execute a serial pixel loop. Each range writes a disjoint region.
+        workers = 1
+        if (
+            8192 <= dim < 2**31
+            and self.device.runtime.tape is None
+            and not self.device.is_capturing
+            and not wp.config.enable_cpu_blocks
+            and not wp.config.print_launches
+            and wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.RELAXED
+        ):
+            available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+            workers = min(8, available, dim // 2048)
+            if workers > 1 and not _disjoint_cpu_outputs(inputs, outputs):
+                workers = 1
+        if workers == 1:
+            wp.launch(kernel, dim=dim, inputs=[0, *inputs, *outputs], device=self.device, block_dim=block_dim)
+            return
+
+        chunk = (dim + workers - 1) // workers
+        commands = [
+            wp.launch(
+                kernel,
+                dim=min(chunk, dim - start),
+                inputs=[start, *inputs, *outputs],
+                device=self.device,
+                block_dim=block_dim,
+                record_cmd=True,
             )
+            for start in range(0, dim, chunk)
+        ]
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(command.launch) for command in commands]
+            for future in futures:
+                future.result()
 
     @property
     def light_count(self) -> int:

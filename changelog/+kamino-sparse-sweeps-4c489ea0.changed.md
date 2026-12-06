@@ -1,0 +1,1 @@
+- Improved Kamino sparse SCC stepping by batching projected sweeps between direct bilateral solves and reducing CPU dispatch for empty inequality schedules.
