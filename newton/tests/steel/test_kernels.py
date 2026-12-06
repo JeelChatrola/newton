@@ -16,6 +16,7 @@ import newton
 from newton._src.solvers.steel import kernels as steel_kernels
 from newton._src.solvers.steel import solver_steel
 from newton._src.solvers.steel._testing import kernel_overrides
+from newton._src.solvers.steel.cpu_fallback import _single_body_normals
 from newton._src.solvers.steel.solver_steel import (
     _DENSE_META_MAX_PARENT,
     _estimate_cholesky_shared_memory,
@@ -697,7 +698,47 @@ def test_propagation_compiles_and_steps_with_velocity_limit_rows(test, device):
             test.assertTrue(np.isfinite(state_1.joint_qd.numpy()).all())
 
 
+@wp.kernel(enable_backward=False)
+def _cpu_normal_run(
+    active: wp.array2d[int],
+    other_dof: wp.array2d[int],
+    types: wp.array2d[int],
+    rows: wp.array3d[float],
+    rhs: wp.array2d[float],
+    diag: wp.array2d[float],
+    impulses: wp.array2d[float],
+    velocity: wp.array2d[float],
+    result: wp.array[wp.vec2i],
+):
+    result[0] = _single_body_normals(
+        0, 1, 5, 6, active, other_dof, types, rows, rows, rhs, diag, diag, 0, 1.0, impulses, velocity
+    )
+
+
 class TestSteelLaunchConfig(unittest.TestCase):
+    def test_cpu_normal_run_stops_at_second_dynamic_body(self):
+        """Preserve row order around inactive normals and the first two-body contact."""
+        with wp.ScopedDevice("cpu"):
+            active = wp.full((1, 5), 6, dtype=int)
+            other_dof = wp.array([[-1, -1, -1, -1, 0]], dtype=int)
+            types = wp.zeros((1, 5), dtype=int)
+            normals = np.zeros((1, 5, 6), dtype=np.float32)
+            normals[:, :, 0] = 1.0
+            rows = wp.array(normals)
+            rhs = wp.array([[-7.0, -2.0, -50.0, -5.0, -100.0]], dtype=float)
+            diag = wp.array([[1.0, 1.0, 0.0, 1.0, 1.0]], dtype=float)
+            impulses = wp.zeros((1, 5), dtype=float)
+            velocity = wp.zeros((1, 12), dtype=float)
+            result = wp.zeros(1, dtype=wp.vec2i)
+            wp.launch(
+                _cpu_normal_run, dim=1, inputs=[active, other_dof, types, rows, rhs, diag, impulses, velocity, result]
+            )
+            np.testing.assert_array_equal(result.numpy()[0], [4, 1])
+            np.testing.assert_array_equal(impulses.numpy()[0], [0.0, 2.0, 0.0, 3.0, 0.0])
+            expected_velocity = np.zeros(12, dtype=np.float32)
+            expected_velocity[6] = 5.0
+            np.testing.assert_array_equal(velocity.numpy()[0], expected_velocity)
+
     def test_cpu_runs_the_matrix_free_solve(self):
         """Construct the default solve on CPU with its portable sweep and the scalar factor kernels."""
         model = _build_chain_model("cpu", num_links=2, num_worlds=1, with_free_body=True)

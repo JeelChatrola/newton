@@ -79,11 +79,19 @@ def _mf_dot(
     v: wp.array2d[float],
 ):
     s = float(0.0)
-    for k in range(6):
-        if dof_a >= 0:
-            s += J_a[world, row, k] * v[world, dof_a + k]
+    # Ground contacts touch one six-DoF segment. Hoist the missing-side test out of its dot product.
+    if dof_a < 0:
         if dof_b >= 0:
-            s += J_b[world, row, k] * v[world, dof_b + k]
+            for k in range(6):
+                s += J_b[world, row, k] * v[world, dof_b + k]
+        return s
+    if dof_b < 0:
+        for k in range(6):
+            s += J_a[world, row, k] * v[world, dof_a + k]
+        return s
+    for k in range(6):
+        s += J_a[world, row, k] * v[world, dof_a + k]
+        s += J_b[world, row, k] * v[world, dof_b + k]
     return s
 
 
@@ -98,11 +106,75 @@ def _mf_apply(
     delta: float,
     v: wp.array2d[float],
 ):
-    for k in range(6):
-        if dof_a >= 0:
-            v[world, dof_a + k] = v[world, dof_a + k] + MiJt_a[world, row, k] * delta
+    if dof_a < 0:
         if dof_b >= 0:
-            v[world, dof_b + k] = v[world, dof_b + k] + MiJt_b[world, row, k] * delta
+            for k in range(6):
+                v[world, dof_b + k] = v[world, dof_b + k] + MiJt_b[world, row, k] * delta
+        return
+    if dof_b < 0:
+        for k in range(6):
+            v[world, dof_a + k] = v[world, dof_a + k] + MiJt_a[world, row, k] * delta
+        return
+    for k in range(6):
+        v[world, dof_a + k] = v[world, dof_a + k] + MiJt_a[world, row, k] * delta
+        v[world, dof_b + k] = v[world, dof_b + k] + MiJt_b[world, row, k] * delta
+
+
+@wp.func
+def _single_body_normals(
+    world: int,
+    first: int,
+    end: int,
+    dof: int,
+    dof_active: wp.array2d[int],
+    dof_static: wp.array2d[int],
+    row_type: wp.array2d[int],
+    jacobian: wp.array3d[float],
+    response: wp.array3d[float],
+    rhs: wp.array2d[float],
+    inverse_mass: wp.array2d[float],
+    row_weight: wp.array2d[float],
+    regularize: int,
+    omega: float,
+    impulses: wp.array2d[float],
+    velocity: wp.array2d[float],
+):
+    """Process consecutive unilateral rows acting on the same six body velocities."""
+    v = wp.spatial_vector()
+    for k in range(6):
+        v[k] = velocity[world, dof + k]
+    row = first
+    changed = int(0)
+    while row < end:
+        if (
+            row_type[world, row] != PGS_CONSTRAINT_TYPE_CONTACT
+            or dof_active[world, row] != dof
+            or dof_static[world, row] >= 0
+        ):
+            break
+        diag = inverse_mass[world, row]
+        if diag <= 0.0:
+            row += 1
+            continue
+        jv = float(0.0)
+        for k in range(6):
+            jv += jacobian[world, row, k] * v[k]
+        weight = float(1.0)
+        if regularize != 0:
+            weight = row_weight[world, row]
+        old = impulses[world, row]
+        delta = -(jv + rhs[world, row]) * diag * weight - (1.0 - weight) * old
+        new_impulse = wp.max(old + omega * delta, 0.0)
+        impulses[world, row] = new_impulse
+        change = new_impulse - old
+        if change != 0.0:
+            changed = 1
+            for k in range(6):
+                v[k] += response[world, row, k] * change
+        row += 1
+    for k in range(6):
+        velocity[world, dof + k] = v[k]
+    return wp.vec2i(row, changed)
 
 
 @wp.kernel(enable_backward=False)
@@ -321,6 +393,56 @@ def pgs_solve_mf_gs_cpu(
 
             dof_a = mf_dof_a[world, cur]
             dof_b = mf_dof_b[world, cur]
+            # Keep an uninterrupted run of normals in local velocity storage. The next friction row,
+            # different dynamic body, or two-body row resumes the ordinary sweep at its original index.
+            if (
+                rt == PGS_CONSTRAINT_TYPE_CONTACT
+                and cur + 2 < mf_main_end
+                and mf_row_type[world, cur + 1] == PGS_CONSTRAINT_TYPE_CONTACT
+            ):
+                span = wp.vec2i(cur, 0)
+                if dof_a >= 0 and dof_b < 0:
+                    span = _single_body_normals(
+                        world,
+                        cur,
+                        mf_main_end,
+                        dof_a,
+                        mf_dof_a,
+                        mf_dof_b,
+                        mf_row_type,
+                        mf_J_a,
+                        mf_MiJt_a,
+                        mf_rhs,
+                        mf_eff_mass_inv,
+                        mf_row_w,
+                        regularize,
+                        omega,
+                        mf_impulses,
+                        v_scratch,
+                    )
+                elif dof_b >= 0 and dof_a < 0:
+                    span = _single_body_normals(
+                        world,
+                        cur,
+                        mf_main_end,
+                        dof_b,
+                        mf_dof_b,
+                        mf_dof_a,
+                        mf_row_type,
+                        mf_J_b,
+                        mf_MiJt_b,
+                        mf_rhs,
+                        mf_eff_mass_inv,
+                        mf_row_w,
+                        regularize,
+                        omega,
+                        mf_impulses,
+                        v_scratch,
+                    )
+                if span[0] > cur:
+                    i = span[0]
+                    changed = wp.max(changed, span[1])
+                    continue
             jv = _mf_dot(mf_J_a, mf_J_b, world, cur, dof_a, dof_b, v_scratch)
             residual = jv + mf_rhs[world, cur]
             old_impulse = mf_impulses[world, cur]

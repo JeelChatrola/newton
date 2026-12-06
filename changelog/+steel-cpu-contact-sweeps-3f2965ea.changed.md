@@ -1,0 +1,1 @@
+- Improved Steel CPU stepping for contacts against static geometry by reusing body velocities across consecutive normal rows.
