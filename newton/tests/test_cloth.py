@@ -1385,6 +1385,33 @@ def _kinematic_corner_model(device, max_velocity=None):
     return model
 
 
+def test_semi_implicit_particle_launch_updates(test, device):
+    """Eager steps must see scalar edits and replacement arrays after warming both state buffers."""
+    model = _kinematic_corner_model(device)
+    solver = newton.solvers.SolverSemiImplicit(model, deterministic=wp.DeterministicMode.RUN_TO_RUN)
+    control = model.control()
+    src, dst = model.state(), model.state()
+    dt = 1.0e-3
+    for _ in range(4):
+        solver.step(src, dst, control, None, dt)
+        src, dst = dst, src
+
+    model.particle_max_velocity = 1.0e-4
+    for replace_buffers in (False, True):
+        if replace_buffers:
+            target = control.particle_target_q.numpy().copy()
+            target[0, 0] += 0.002
+            control.particle_target_q = wp.array(target, dtype=wp.vec3, device=device)
+            dst.particle_qd = wp.full_like(dst.particle_qd, value=wp.vec3(float("nan")))
+        expected = model.state()
+        # An active tape uses the ordinary launches with these same inputs.
+        with wp.Tape():
+            solver.step(src, expected, control, None, dt)
+        solver.step(src, dst, control, None, dt)
+        np.testing.assert_array_equal(dst.particle_q.numpy(), expected.particle_q.numpy())
+        np.testing.assert_array_equal(dst.particle_qd.numpy(), expected.particle_qd.numpy())
+
+
 def test_kinematic_particle_parity(test, device):
     """Every supported solver lands a massive KINEMATIC particle exactly on its target with qd = delta / dt."""
     dt = 1.0e-3
@@ -1537,6 +1564,7 @@ def test_kinematic_particle_unsupported_solvers(test, device):
 
 
 for _test in (
+    test_semi_implicit_particle_launch_updates,
     test_kinematic_particle_parity,
     test_kinematic_particle_xpbd_spring_neighbor,
     test_kinematic_particle_vbd_hard_attachment,

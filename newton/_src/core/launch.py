@@ -5,6 +5,7 @@
 
 from struct import pack
 
+import numpy as np
 import warp as wp
 from warp._src.codegen import StructInstance
 
@@ -21,6 +22,8 @@ def _argument_key(arg):
     if isinstance(arg, StructInstance):
         # Keep the struct alive with the command and repack after a field changes.
         return type(arg), id(arg), arg, bytes(arg.__ctype__())
+    if type(arg) in (np.float32, np.float64):
+        return type(arg), arg.tobytes()
     # Interop objects and array subclasses can change their storage or layout.
     return NotImplemented
 

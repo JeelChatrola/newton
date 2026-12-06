@@ -662,9 +662,9 @@ def eval_body_contact_per_contact(
     contact_wrench[2 * tid + 1] = wrench_b
 
 
-def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.array):
+def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.array, *, launch=wp.launch):
     if model.particle_count > 1 and model.particle_grid is not None:
-        wp.launch(
+        launch(
             kernel=eval_particle_contact,
             dim=model.particle_count,
             inputs=[
@@ -685,7 +685,7 @@ def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.arra
         )
 
 
-def eval_triangle_contact_forces(model: Model, state: State, particle_f: wp.array):
+def eval_triangle_contact_forces(model: Model, state: State, particle_f: wp.array, *, launch=wp.launch):
     if model.tri_count and model.particle_count:
         cpu_forward = (
             model.device.is_cpu
@@ -693,7 +693,7 @@ def eval_triangle_contact_forces(model: Model, state: State, particle_f: wp.arra
             and not particle_f.requires_grad
             and not model.particle_radius.requires_grad
         )
-        wp.launch(
+        launch(
             kernel=eval_triangle_contact_cpu if cpu_forward else eval_triangle_contact,
             dim=model.tri_count if cpu_forward else model.tri_count * model.particle_count,
             inputs=[
