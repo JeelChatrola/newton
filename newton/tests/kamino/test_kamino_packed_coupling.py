@@ -37,6 +37,7 @@ class TestKaminoPackedCoupling(NewtonTestCase):
         )
         solver, packed, blocks = Mock(), Mock(), Mock()
         path = SimpleNamespace(
+            _launch=Mock(),
             size=SimpleNamespace(num_worlds=2, max_of_num_bilateral_joint_cts=16),
             device=SimpleNamespace(is_cuda=True),
             bilateral_solver=solver,
@@ -52,14 +53,12 @@ class TestKaminoPackedCoupling(NewtonTestCase):
         for selected in (blocks, None, blocks):
             packed.reset_mock()
             solver.reset_mock()
-            with (
-                patch.object(sparse, "_can_use_fused_bilateral_inverse", return_value=False),
-                patch.object(wp, "launch") as launch,
-            ):
+            path._launch.reset_mock()
+            with patch.object(sparse, "_can_use_fused_bilateral_inverse", return_value=False):
                 sparse._solve_sparse_bilateral_block(path, problem, joint_blocks=selected)
             rhs_calls = [
                 call
-                for call in launch.call_args_list
+                for call in path._launch.call_args_list
                 if call.kwargs.get("kernel") is sparse._build_sparse_bilateral_rhs
             ]
             self.assertEqual(len(rhs_calls), int(selected is None))

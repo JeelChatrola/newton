@@ -12,6 +12,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.core.launch import LaunchCache
 from newton._src.solvers.kamino._src.core.types import vec6f
 from newton._src.solvers.kamino._src.solvers.scc import sparse
 from newton._src.solvers.kamino._src.solvers.scc.decoupling import SparseDecoupledRows
@@ -100,6 +101,7 @@ def _fixture(device, *, topology="chain"):
         num_nzb=ints([block_stride] * worlds),
     )
     path = SimpleNamespace(
+        _launch=LaunchCache(),
         device=device,
         size=SimpleNamespace(num_worlds=worlds, max_of_num_bodies=2),
         jacobians=SimpleNamespace(
