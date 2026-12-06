@@ -685,6 +685,17 @@ def _build_fk_level_topology(
     if np.count_nonzero(body_joint >= 0) != len(articulation_children):
         return None
 
+    if not np.any(joint_parents[articulation_joints] >= 0):
+        # Independent roots form a single level in each occupied articulation.
+        counts = np.bincount(articulation_ids, minlength=articulation_count)
+        occupied = counts != 0
+        return (
+            np.concatenate(([0], np.cumsum(occupied))).astype(np.int32),
+            np.concatenate(([0], np.cumsum(counts[occupied]))).astype(np.int32),
+            articulation_joints[np.argsort(articulation_ids, kind="stable")],
+            np.full(len(articulation_joints), -1, dtype=np.int32),
+        )
+
     parent_joint = np.full(len(joint_articulations), -1, dtype=np.int32)
     has_parent_body = (joint_parents[articulation_joints] >= 0) & (joint_parents[articulation_joints] <= max_child)
     parent_joint[articulation_joints[has_parent_body]] = body_joint[joint_parents[articulation_joints[has_parent_body]]]
@@ -15113,84 +15124,50 @@ class ModelBuilder:
                 ("equality_constraint_world", self._eq_list("equality_constraint_world")),
             ]
 
-        all_world_indices = set()
+        world_runs = []
 
         for array_name, world_array in world_arrays:
             if len(world_array) == 0:
                 continue
-
-            arr = np.array(world_array, dtype=np.int32)
-
-            # Check for invalid world indices (must be in range [-1, world_count-1])
+            arr = np.asarray(world_array, dtype=np.int32)
             max_valid = self.world_count - 1
-            invalid_indices = np.where((arr < -1) | (arr > max_valid))[0]
-            if len(invalid_indices) > 0:
-                invalid_values = arr[invalid_indices]
+            invalid_indices = np.flatnonzero((arr < -1) | (arr > max_valid))
+            if len(invalid_indices):
                 raise ValueError(
-                    f"Invalid world index in {array_name}: found value(s) {invalid_values.tolist()} "
+                    f"Invalid world index in {array_name}: found value(s) {arr[invalid_indices].tolist()} "
                     f"at indices {invalid_indices.tolist()}. Valid range is -1 to {max_valid} (world_count={self.world_count})."
                 )
 
-            # Check for global entity positioning (world -1)
-            # Find first and last occurrence of -1
-            negative_indices = np.where(arr == -1)[0]
-            if len(negative_indices) > 0:
-                # Check that all -1s form contiguous blocks at start and/or end
-                # Count -1s at the start
-                start_neg_count = 0
-                for i in range(len(arr)):
-                    if arr[i] == -1:
-                        start_neg_count += 1
-                    else:
-                        break
-
-                # Count -1s at the end (but only if they don't overlap with start)
-                end_neg_count = 0
-                if start_neg_count < len(arr):  # There are non-negative values after the start block
-                    for i in range(len(arr) - 1, -1, -1):
-                        if arr[i] == -1:
-                            end_neg_count += 1
-                        else:
-                            break
-
-                expected_neg_count = start_neg_count + end_neg_count
-                actual_neg_count = len(negative_indices)
-
-                if expected_neg_count != actual_neg_count:
-                    # There are -1s in the middle
-                    raise ValueError(
-                        f"Invalid world ordering in {array_name}: global entities (world -1) "
-                        f"must only appear at the beginning or end of the array, not in the middle. "
-                        f"Found -1 values at indices: {negative_indices.tolist()}"
-                    )
-
-            # Check monotonic ordering for non-negative values
-            non_neg_mask = arr >= 0
-            if np.any(non_neg_mask):
-                non_neg_values = arr[non_neg_mask]
-
-                # Check that non-negative values are monotonic (non-decreasing)
-                if not np.all(non_neg_values[1:] >= non_neg_values[:-1]):
-                    # Find where the order breaks
-                    for i in range(1, len(non_neg_values)):
-                        if non_neg_values[i] < non_neg_values[i - 1]:
-                            raise ValueError(
-                                f"Invalid world ordering in {array_name}: world indices must be monotonic "
-                                f"(non-decreasing). Found world {non_neg_values[i]} after world {non_neg_values[i - 1]}."
-                            )
-
-                # Collect all non-negative world indices for contiguity check
-                all_world_indices.update(non_neg_values)
-
-        # Check contiguity: all world indices should form a sequence 0, 1, 2, ..., n-1
-        if all_world_indices:
-            world_list = sorted(all_world_indices)
-            expected = list(range(world_list[-1] + 1))
-
-            if world_list != expected:
-                missing = set(expected) - set(world_list)
+            # Global rows can border the nonnegative span, but cannot interrupt it.
+            non_global = np.flatnonzero(arr >= 0)
+            if not len(non_global):
+                continue
+            span = arr[non_global[0] : non_global[-1] + 1]
+            if len(span) != len(non_global):
                 raise ValueError(
-                    f"World indices are not contiguous. Missing world(s): {sorted(missing)}. "
+                    f"Invalid world ordering in {array_name}: global entities (world -1) "
+                    f"must only appear at the beginning or end of the array, not in the middle. "
+                    f"Found -1 values at indices: {np.flatnonzero(arr == -1).tolist()}"
+                )
+            decreases = np.flatnonzero(span[1:] < span[:-1])
+            if len(decreases):
+                i = decreases[0]
+                raise ValueError(
+                    f"Invalid world ordering in {array_name}: world indices must be monotonic "
+                    f"(non-decreasing). Found world {span[i + 1]} after world {span[i]}."
+                )
+            world_runs.append(span)
+
+        # An entity family may skip a world that another family occupies.
+        if world_runs:
+            seen = np.zeros(max(int(span[-1]) for span in world_runs) + 1, dtype=bool)
+            for span in world_runs:
+                seen[span] = True
+            if not seen.all():
+                missing = np.flatnonzero(~seen).tolist()
+                world_list = list(np.flatnonzero(seen).astype(np.int32))
+                raise ValueError(
+                    f"World indices are not contiguous. Missing world(s): {missing}. "
                     f"Found worlds: {world_list}. Worlds must form a continuous sequence starting from 0."
                 )
 
@@ -15279,8 +15256,10 @@ class ModelBuilder:
         if len(articulated_joints) == 0:
             return
 
-        arts = joint_articulation[articulated_joints]
         parents = joint_parent[articulated_joints]
+        if not np.any(parents >= 0):
+            return
+        arts = joint_articulation[articulated_joints]
         children = joint_child[articulated_joints]
 
         # Map each body to one articulation that contains it as a joint child.
@@ -15725,10 +15704,11 @@ class ModelBuilder:
             _validate_particle_topology("edge_indices", edge_indices[:, 2:])
 
         if joint_count > 0:
-            joint_arrays = [
-                ("joint_mimic_joint", self.joint_mimic_joint),
-                ("joint_mimic_coeffs", self.joint_mimic_coeffs),
-            ]
+            with self._raw_array_access():
+                joint_arrays = [
+                    ("joint_mimic_joint", self.joint_mimic_joint),
+                    ("joint_mimic_coeffs", self.joint_mimic_coeffs),
+                ]
             for name, arr in joint_arrays:
                 if len(arr) != joint_count:
                     raise ValueError(
@@ -16649,11 +16629,7 @@ class ModelBuilder:
 
         n_shapes = len(self.shape_type)
         shape_type_arr = np.asarray(self.shape_type, dtype=np.int32)
-        shape_flags_arr = (
-            np.asarray(self.shape_flags, dtype=np.int32)
-            if isinstance(self.shape_flags, np.ndarray)
-            else np.asarray([flag_to_int(f) for f in self.shape_flags], dtype=np.int32)
-        )
+        shape_flags_arr = np.asarray(self.shape_flags, dtype=np.int32)
         shape_scale_arr = (
             pack_warp_values(self.shape_scale, wp.vec3) if n_shapes > 0 else np.empty((0, 3), dtype=np.float32)
         )
@@ -16717,7 +16693,7 @@ class ModelBuilder:
                 self.shape_transform, dtype=wp.transform, requires_grad=requires_grad
             )
             m.shape_body = wp.array(self.shape_body, dtype=wp.int32)
-            m.shape_flags = wp.array(self.shape_flags, dtype=wp.int32)
+            m.shape_flags = wp.array(shape_flags_arr, dtype=wp.int32)
             m.body_shapes = self.body_shapes
 
             generated_shape_sources = list(self.shape_source)
@@ -17836,7 +17812,7 @@ class ModelBuilder:
             m.joint_child = wp.array(joint_child_np, dtype=wp.int32)
             m.joint_X_p = warp_array_from_values(self.joint_X_p, dtype=wp.transform, requires_grad=requires_grad)
             m.joint_X_c = warp_array_from_values(self.joint_X_c, dtype=wp.transform, requires_grad=requires_grad)
-            m.joint_dof_dim = wp.array(np.array(self.joint_dof_dim), dtype=wp.int32, ndim=2)
+            m.joint_dof_dim = wp.array(self.joint_dof_dim, dtype=wp.int32, ndim=2)
             m.joint_axis = warp_array_from_values(self.joint_axis, dtype=wp.vec3, requires_grad=requires_grad)
             m.joint_q = wp.array(self.joint_q, dtype=wp.float32, requires_grad=requires_grad)
             m.joint_qd = wp.array(self.joint_qd, dtype=wp.float32, requires_grad=requires_grad)
@@ -18320,6 +18296,8 @@ class ModelBuilder:
         if self.joint_count == 0 or body_count == 0 or self.shape_count == 0:
             return empty
         joint_parent = np.asarray(self.joint_parent, dtype=np.int64)
+        if not np.any(joint_parent >= 0):
+            return empty
         joint_child = np.asarray(self.joint_child, dtype=np.int64)
         joint_type = np.asarray(self.joint_type, dtype=np.int64)
         dof_count = np.asarray(self.joint_dof_dim, dtype=np.int64).reshape(-1, 2).sum(axis=1)
@@ -18563,6 +18541,7 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_target_q": wp.float32,
     "joint_target_qd": wp.float32,
     "joint_act": wp.float32,
+    "joint_mimic_joint": wp.int32,
     "joint_articulation": wp.int32,
     "joint_parent": wp.int32,
     "joint_child": wp.int32,

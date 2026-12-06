@@ -67,6 +67,19 @@ def _select(model, variants, bodies=None):
 
 
 class TestBodyVariants(unittest.TestCase):
+    def test_finalize_without_variants(self):
+        """Keep empty variant tables and independent, unselected body and shape rows."""
+        builder = newton.ModelBuilder()
+        builder.add_shape_box(builder.add_body(), hx=0.1, hy=0.1, hz=0.1)
+        model = builder.finalize(device="cpu")
+        self.assertEqual(model.body_variant_labels(0), [])
+        np.testing.assert_array_equal(model.body_variant.numpy(), [-1])
+        np.testing.assert_array_equal(model._shape_variant_shape.numpy(), [-1])
+        np.testing.assert_array_equal(model._variant_row_shape_start.numpy(), [0])
+        self.assertEqual(model._variant_mass.size, 0)
+        model._body_variant_count.fill_(1)
+        np.testing.assert_array_equal(model._body_variant_first.numpy(), [0])
+
     def test_finalize_tables_and_initial_selection(self):
         cube, spheres = _variant("cube"), _variant("spheres")
         env = newton.ModelBuilder()

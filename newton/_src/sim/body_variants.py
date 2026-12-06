@@ -328,6 +328,25 @@ class _VariantShapeRows:
         """
         device = m.device
         shape_count = m.shape_count
+        if not self.variant_sets:
+            # Keep the same shape-stable tables without staging empty or uniform data on the host.
+            m._body_variant_set = np.full(builder.body_count, -1, dtype=np.int32)
+            m._body_variant_count = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+            m._body_variant_first = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+            m._body_variant_rows = wp.zeros(builder.body_count, dtype=wp.vec2i, device=device)
+            m._body_variant_inertia_start = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+            m._variant_mass = wp.empty(0, dtype=wp.float32, device=device)
+            m._variant_com = wp.empty(0, dtype=wp.vec3, device=device)
+            m._variant_inertia = wp.empty(0, dtype=wp.mat33, device=device)
+            m._variant_row_shape_start = wp.zeros(1, dtype=wp.int32, device=device)
+            m._variant_row_shape = wp.empty(0, dtype=wp.int32, device=device)
+            m._variant_row_shapes = wp.empty(0, dtype=wp.int32, device=device)
+            m._variant_row_flags = wp.empty(0, dtype=wp.int32, device=device)
+            m._shape_variant_row = wp.zeros(shape_count, dtype=wp.bool, device=device)
+            m._shape_variant_shape = wp.full(shape_count, -1, dtype=wp.int32, device=device)
+            m.body_variant = wp.full(builder.body_count, -1, dtype=wp.int32, device=device)
+            return
+
         rows = self._rows
         variant_sets = list(self.variant_sets.values())
         set_index = {id(variant_set): k for k, variant_set in enumerate(variant_sets)}
