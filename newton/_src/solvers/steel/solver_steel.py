@@ -214,8 +214,6 @@ from .kernels import (
     reserve_world_row_slots,
     reserve_world_row_slots_serial,
     reset_row_warmstart,
-    rotate_mf_body_Hinv_to_free_root_anchor,
-    rotate_mf_rows_to_free_root_anchor,
     rotate_propagation_rows_to_free_root_anchor,
     scale_shape_friction,
     scatter_augmented_drive_dof_K,
@@ -11391,21 +11389,6 @@ class SolverSteel(SolverBase, CouplingInterface):
     def _mf_pgs_setup(self, state_aug: State, dt: float):
         """Compute free-body inverse inertias, row responses, effective masses and right-hand sides."""
         model = self.model
-        # Rows are built in world axes; express them in each free body's FREE-joint anchor frame.
-        wp.launch(
-            rotate_mf_rows_to_free_root_anchor,
-            dim=self._world_count * self._free_body_constraint_max,
-            inputs=[
-                self._mf_constraint_count,
-                self._free_body_constraint_max,
-                self._body_to_articulation,
-                self._free_root_anchor,
-                self._mf_body_a,
-                self._mf_body_b,
-            ],
-            outputs=[self._mf_J_a, self._mf_J_b],
-            device=model.device,
-        )
         wp.launch(
             compute_mf_body_Hinv,
             dim=self._free_rigid_body_count,
@@ -11417,27 +11400,11 @@ class SolverSteel(SolverBase, CouplingInterface):
                 model.body_flags,
                 self._articulation_dof_start,
                 self._joint_armature_device,
-            ],
-            outputs=[self._mf_body_Hinv],
-            device=model.device,
-        )
-        wp.launch(
-            rotate_mf_body_Hinv_to_free_root_anchor,
-            dim=self._free_rigid_body_count,
-            inputs=[
-                self._free_rigid_body_indices,
-                state_aug._body_I_s,
-                self._body_to_articulation,
-                model.body_flags,
-                self._articulation_dof_start,
-                self._joint_armature_device,
                 self._free_root_anchor,
             ],
             outputs=[self._mf_body_Hinv],
             device=model.device,
         )
-        self._mf_rhs.zero_()
-        self._mf_eff_mass_inv.zero_()
         wp.launch(
             compute_mf_effective_mass_and_rhs,
             dim=self._world_count * self._free_body_constraint_max,
@@ -11454,6 +11421,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._mf_row_rebound_velocity,
                 int(self._has_contact_target_velocity),
                 self._body_to_articulation,
+                self._free_root_anchor,
                 self._articulation_dof_start,
                 self._v_hat,
                 self._mf_row_max_depenetration_velocity,
@@ -16627,13 +16595,20 @@ def _get_pgs_solve_mf_gs_kernel(
                         const unsigned invalid = __ballot_sync(MASK, !eligible);
                         const int n = invalid ? __ffs(invalid) - 1 : 32;
                         if (n == 0) break;
-                        float next = 0.0f, change = 0.0f;
-                        bool projected = false;
-                        if (lane < n) {{
-                            const float inv = __int_as_float(desc.y);
-                            if (!(inv <= 0.0f)) {{
-                                projected = true;
-                                const float* j = j_normal[q];
+                        // Keep a fixed window of independent row descriptors in registers.
+                        // Each change requires later rows to project again at the new velocity.
+                        const float inv = lane < n ? __int_as_float(desc.y) : 0.0f;
+                        const bool project = lane < n && !(inv <= 0.0f);
+                        const float old = project ? s_lam_mf[q] : 0.0f;
+                        const float w = (project && regularize) ? mf_row_w.data[off_mf + q] : 1.0f;
+                        float j[6];
+                        #pragma unroll
+                        for (int d = 0; d < 6; ++d) j[d] = project ? j_normal[q][d] : 0.0f;
+                        float next = old;
+                        int first = 0;
+                        while (first < n) {{
+                            float change = 0.0f;
+                            if (lane >= first && project) {{
                                 // Match the original shuffle tree, including the padded zero lanes.
                                 const float p0 = __fmul_rn(j[0], v0), p1 = __fmul_rn(j[1], v1);
                                 const float p2 = __fmul_rn(j[2], v2), p3 = __fmul_rn(j[3], v3);
@@ -16642,26 +16617,23 @@ def _get_pgs_solve_mf_gs_kernel(
                                 const float jv = a ? ((p0+p4)+e) + ((p1+p5)+o)
                                                    : (e+(p4+p0)) + (o+(p5+p1));
                                 const float residual = jv + __int_as_float(desc.z);
-                                const float old = s_lam_mf[q];
-                                const float w = regularize ? mf_row_w.data[off_mf + q] : 1.0f;
                                 const float delta = -residual * inv * w - (1.0f - w) * old;
                                 next = old + omega * delta;
                                 if (next < 0.0f) next = 0.0f;
                                 change = next - old;
                             }}
-                        }}
-                        const unsigned changed = __ballot_sync(MASK, change != 0.0f);
-                        const int last = changed ? __ffs(changed) - 1 : n - 1;
-                        if (projected && lane <= last) s_lam_mf[q] = next;
-                        if (changed) {{
+                            const unsigned changed = __ballot_sync(MASK, change != 0.0f);
+                            if (!changed) break;
+                            const int last = __ffs(changed) - 1;
                             const float d = __shfl_sync(MASK, change, last);
-                            const float* y = y_normal[r+last];
+                            const float* y = y_normal[r + last];
                             v0 += y[0]*d; v1 += y[1]*d; v2 += y[2]*d;
                             v3 += y[3]*d; v4 += y[4]*d; v5 += y[5]*d;
                             iteration_changed = 1;
+                            first = last + 1;
                         }}
-                        r += last + 1;
-                        __syncwarp();
+                        if (project) s_lam_mf[q] = next;
+                        r += n;
                     }}
                     if (lane == 0) {{
                         s_v[0] = v0; s_v[1] = v1; s_v[2] = v2;

@@ -289,6 +289,7 @@ def _mf_speculative_rhs(device, scale: float) -> float:
             wp.zeros((1, 1), dtype=wp.float32, device=device),
             0,
             wp.array([-1], dtype=wp.int32, device=device),
+            wp.empty(0, dtype=wp.quat, device=device),
             wp.array([0], dtype=wp.int32, device=device),
             wp.zeros((1,), dtype=wp.float32, device=device),
             wp.full((1, 1), wp.inf, dtype=wp.float32, device=device),

@@ -7609,14 +7609,14 @@ def compute_mf_body_Hinv(
     body_flags: wp.array[wp.int32],
     articulation_dof_start: wp.array[int],
     joint_armature: wp.array[float],
+    free_root_anchor: wp.array[wp.quat],
     # outputs
     mf_body_Hinv: wp.array[wp.spatial_matrix],
 ):
-    """Compute H^-1 = inverse(body_I_s + diag(armature)) for free rigid bodies.
+    """Invert each free body's spatial inertia in its FREE-joint parent-anchor frame.
 
-    For root free joints, H = body_I_s in articulation-local coordinates, plus the free
-    joint's armature on the diagonal as in the articulated mass matrix. This remains a
-    full 6x6 matrix for bodies with non-zero CoM offsets.
+    Add the joint armature in anchor coordinates. The full 6x6 inertia includes
+    coupling from an offset center of mass.
     """
     b = free_rigid_body_indices[wp.tid()]
     art = body_to_articulation[b]
@@ -7629,67 +7629,9 @@ def compute_mf_body_Hinv(
         return
 
     H = body_I_s[b]
-    dof_start = articulation_dof_start[art]
-    for k in range(6):
-        H[k, k] = H[k, k] + joint_armature[dof_start + k]
-    mf_body_Hinv[b] = spatial_matrix_block_inverse(H)
-
-
-@wp.kernel
-def rotate_mf_rows_to_free_root_anchor(
-    mf_constraint_count: wp.array[int],
-    mf_max_constraints: int,
-    body_to_articulation: wp.array[int],
-    free_root_anchor: wp.array[wp.quat],
-    mf_body_a: wp.array2d[int],
-    mf_body_b: wp.array2d[int],
-    # in-out
-    mf_J_a: wp.array3d[float],
-    mf_J_b: wp.array3d[float],
-):
-    """Express this step's world-frame matrix-free rows in each body's FREE-joint parent-anchor frame.
-
-    A free rigid body's ``joint_qd`` is expressed in that frame. World-aligned anchors are skipped, so the
-    row builders' arithmetic is unchanged for them.
-    """
-    tid = wp.tid()
-    world = tid // mf_max_constraints
-    row = tid - world * mf_max_constraints
-    if row >= mf_constraint_count[world]:
-        return
-    body_a = mf_body_a[world, row]
-    if body_a >= 0:
-        _rotate_row_to_anchor(mf_J_a, world, row, free_root_anchor[body_to_articulation[body_a]])
-    body_b = mf_body_b[world, row]
-    if body_b >= 0:
-        _rotate_row_to_anchor(mf_J_b, world, row, free_root_anchor[body_to_articulation[body_b]])
-
-
-@wp.kernel
-def rotate_mf_body_Hinv_to_free_root_anchor(
-    free_rigid_body_indices: wp.array[int],
-    body_I_s: wp.array[wp.spatial_matrix],
-    body_to_articulation: wp.array[int],
-    body_flags: wp.array[wp.int32],
-    articulation_dof_start: wp.array[int],
-    joint_armature: wp.array[float],
-    free_root_anchor: wp.array[wp.quat],
-    # in-out
-    mf_body_Hinv: wp.array[wp.spatial_matrix],
-):
-    """Recompute H^-1 = inverse(S' body_I_s S + diag(armature)) for free rigid bodies with a rotated anchor.
-
-    S = diag(R, R) for the anchor rotation R. World-aligned anchors and kinematic bodies keep
-    :func:`compute_mf_body_Hinv`'s result.
-    """
-    b = free_rigid_body_indices[wp.tid()]
-    art = body_to_articulation[b]
-    if art < 0:
-        return
     anchor = free_root_anchor[art]
-    if _is_identity_rotation(anchor) or (body_flags[b] & BodyFlags.KINEMATIC) != 0:
-        return
-    H = _spatial_matrix_world_to_anchor(body_I_s[b], anchor)
+    if not _is_identity_rotation(anchor):
+        H = _spatial_matrix_world_to_anchor(H, anchor)
     dof_start = articulation_dof_start[art]
     for k in range(6):
         H[k, k] = H[k, k] + joint_armature[dof_start + k]
@@ -7710,6 +7652,7 @@ def compute_mf_effective_mass_and_rhs(
     mf_row_rebound_velocity: wp.array2d[float],
     has_target_velocity: int,
     body_to_articulation: wp.array[int],
+    free_root_anchor: wp.array[wp.quat],
     articulation_dof_start: wp.array[int],
     incident_velocity: wp.array[float],
     mf_row_max_depenetration_velocity: wp.array2d[float],
@@ -7743,10 +7686,17 @@ def compute_mf_effective_mass_and_rhs(
     world = tid // mf_max_constraints
     i = tid % mf_max_constraints
     if i >= mf_constraint_count[world]:
+        mf_rhs[world, i] = 0.0
+        mf_eff_mass_inv[world, i] = 0.0
         return
 
     ba = mf_body_a[world, i]
     bb = mf_body_b[world, i]
+    # The row builders use world axes. The solver stores free-body velocities in anchor coordinates.
+    if ba >= 0:
+        _rotate_row_to_anchor(mf_J_a, world, i, free_root_anchor[body_to_articulation[ba]])
+    if bb >= 0:
+        _rotate_row_to_anchor(mf_J_b, world, i, free_root_anchor[body_to_articulation[bb]])
     Ja = wp.spatial_vector(
         mf_J_a[world, i, 0],
         mf_J_a[world, i, 1],
