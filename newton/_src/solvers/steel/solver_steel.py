@@ -6927,6 +6927,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 self._max_world_dofs == 6
                 and not self._friction_anchors_enabled
                 and self._friction_every_contact
+                and max(self._iterations, self._velocity_iterations) > 1
                 and self._mfgs_pair_cache
                 and 3 <= mf_rows <= 256
                 and self._articulation_constraint_max <= 32
