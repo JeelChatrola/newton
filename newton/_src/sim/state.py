@@ -55,6 +55,8 @@ class State:
     store and update the simulation's current configuration and derived data.
     """
 
+    _fk_launch_cache: tuple[tuple, wp.Launch] | None = None
+
     def __init__(self) -> None:
         """
         Initialize an empty State object.

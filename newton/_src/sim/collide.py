@@ -6,7 +6,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 from dataclasses import dataclass
-from functools import cache
+from functools import cache, lru_cache
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -262,6 +262,13 @@ class ContactWriterData:
     shape_angular_velocity: wp.array[wp.vec3]
     collision_update_dt: float
     max_speculative_extension: float
+
+
+def _pack_contact_writer(**fields):
+    writer = ContactWriterData()
+    for name, value in fields.items():
+        setattr(writer, name, value)
+    return writer
 
 
 @wp.func
@@ -3501,29 +3508,6 @@ class CollisionPipeline:
                 **broad_phase_speculative_kwargs,
             )
 
-        # Create ContactWriterData struct for custom contact writing
-        writer_data = ContactWriterData()
-        writer_data.contact_max = contacts.rigid_contact_max
-        writer_data.shape_index_bits = self._contact_sort_key_shape_index_bits
-        writer_data.sub_key_bits = self._contact_sort_sub_key_bits
-        writer_data.body_q = state.body_q
-        writer_data.shape_body = model.shape_body
-        writer_data.shape_gap = shape_gap
-        writer_data.contact_count = contacts.rigid_contact_count
-        writer_data.out_shape0 = contacts.rigid_contact_shape0
-        writer_data.out_shape1 = contacts.rigid_contact_shape1
-        writer_data.out_point0 = contacts.rigid_contact_point0
-        writer_data.out_point1 = contacts.rigid_contact_point1
-        writer_data.out_offset0 = contacts.rigid_contact_offset0
-        writer_data.out_offset1 = contacts.rigid_contact_offset1
-        writer_data.out_normal = contacts.rigid_contact_normal
-        writer_data.out_margin0 = contacts.rigid_contact_margin0
-        writer_data.out_margin1 = contacts.rigid_contact_margin1
-        writer_data.out_tids = contacts.rigid_contact_tids
-
-        writer_data.out_stiffness = contacts.rigid_contact_stiffness
-        writer_data.out_damping = contacts.rigid_contact_damping
-        writer_data.out_friction = contacts.rigid_contact_friction
         if self.deterministic and contacts.rigid_contact_max != self._sort_key_array.shape[0]:
             raise ValueError(
                 f"Contacts buffer capacity ({contacts.rigid_contact_max}) does not match the "
@@ -3532,12 +3516,45 @@ class CollisionPipeline:
                 f"compatibility, so the sizes must match exactly. Use CollisionPipeline.contacts() "
                 f"or pass matching rigid_contact_max."
             )
-        writer_data.out_sort_key = self._sort_key_array
-        writer_data.shape_transform = self.geom_transform
-        writer_data.shape_linear_velocity = self._shape_linear_velocity
-        writer_data.shape_angular_velocity = self._shape_angular_velocity
-        writer_data.collision_update_dt = collision_update_dt
-        writer_data.max_speculative_extension = max_speculative_extension
+        fields = {
+            "contact_max": contacts.rigid_contact_max,
+            "shape_index_bits": self._contact_sort_key_shape_index_bits,
+            "sub_key_bits": self._contact_sort_sub_key_bits,
+            "body_q": state.body_q,
+            "shape_body": model.shape_body,
+            "shape_gap": shape_gap,
+            "contact_count": contacts.rigid_contact_count,
+            "out_shape0": contacts.rigid_contact_shape0,
+            "out_shape1": contacts.rigid_contact_shape1,
+            "out_point0": contacts.rigid_contact_point0,
+            "out_point1": contacts.rigid_contact_point1,
+            "out_offset0": contacts.rigid_contact_offset0,
+            "out_offset1": contacts.rigid_contact_offset1,
+            "out_normal": contacts.rigid_contact_normal,
+            "out_margin0": contacts.rigid_contact_margin0,
+            "out_margin1": contacts.rigid_contact_margin1,
+            "out_tids": contacts.rigid_contact_tids,
+            "out_stiffness": contacts.rigid_contact_stiffness,
+            "out_damping": contacts.rigid_contact_damping,
+            "out_friction": contacts.rigid_contact_friction,
+            "out_sort_key": self._sort_key_array,
+            "shape_transform": self.geom_transform,
+            "shape_linear_velocity": self._shape_linear_velocity,
+            "shape_angular_velocity": self._shape_angular_velocity,
+            "collision_update_dt": collision_update_dt,
+            "max_speculative_extension": max_speculative_extension,
+        }
+        # The default writer is read-only on the host. Keep two packed structs
+        # with the output buffer for simulations that alternate input states.
+        # Custom narrow phases receive a fresh struct on every call.
+        pack_writer = _pack_contact_writer
+        if type(self.narrow_phase) is _PipelineNarrowPhase and all(
+            value is None or type(value) in (wp.array, int, float) for value in fields.values()
+        ):
+            if contacts._writer_cache is None:
+                contacts._writer_cache = lru_cache(maxsize=2)(_pack_contact_writer)
+            pack_writer = contacts._writer_cache
+        writer_data = pack_writer(**fields)
         # Run narrow phase with custom contact writer (writes directly to Contacts format)
         launch_narrow_phase = self.narrow_phase.launch_custom_write
         narrow_phase_extension_kwargs = {}

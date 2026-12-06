@@ -377,6 +377,24 @@ def test_expert_narrow_phase_empty_voxel_resolution(test, device):
 
 
 class TestCollisionPipeline(unittest.TestCase):
+    def test_reuse_contacts_after_replacing_output_array(self):
+        builder = newton.ModelBuilder()
+        builder.add_ground_plane()
+        builder.add_shape_sphere(builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.5))), radius=1.0)
+        model = builder.finalize(device="cpu")
+        pipeline = newton.CollisionPipeline(model, broad_phase="explicit")
+        state = model.state()
+        contacts = pipeline.contacts()
+        pipeline.collide(state, contacts)
+        self.assertGreater(int(contacts.rigid_contact_count.numpy()[0]), 0)
+
+        original = contacts.rigid_contact_shape0
+        original.fill_(-1)
+        contacts.rigid_contact_shape0 = wp.clone(original)
+        pipeline.collide(state, contacts)
+        self.assertGreaterEqual(int(contacts.rigid_contact_shape0.numpy()[0]), 0)
+        self.assertEqual(int(original.numpy()[0]), -1)
+
     def test_explicit_performance_warning_setup(self):
         """Reuse explicit setup's readback and warn about the configured list."""
         builder = newton.ModelBuilder()

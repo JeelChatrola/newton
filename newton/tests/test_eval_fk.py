@@ -607,6 +607,26 @@ def test_wide_level_serial_fallback(test, device):
     assert_np_equal(state_public.body_q.numpy()[child], np.array(root_pose * child_pose), tol=1.0e-6)
 
 
+def test_replaced_fk_buffers(test, device):
+    builder = newton.ModelBuilder()
+    builder.add_body()
+    model = builder.finalize(device=device)
+    state = model.state()
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    initial_pose = state.body_q
+    state.body_q = wp.empty_like(initial_pose)
+    coords = state.joint_q.numpy().copy()
+    coords[0] = 1.25
+    replacement = wp.array(coords, dtype=float, device=device)
+    newton.eval_fk(model, replacement, state.joint_qd, state)
+    test.assertEqual(initial_pose.numpy()[0, 0], 0.0)
+    test.assertEqual(state.body_q.numpy()[0, 0], 1.25)
+    coords[0] = -0.5
+    replacement.assign(coords)
+    newton.eval_fk(model, replacement, state.joint_qd, state)
+    test.assertEqual(state.body_q.numpy()[0, 0], -0.5)
+
+
 def _eval_fk_gradients(
     model: newton.Model,
     body: int,
@@ -663,6 +683,7 @@ def test_public_gradients(test, device):
         test.assertAlmostEqual(float(gradient @ direction), (losses[1] - losses[0]) / (2 * epsilon), delta=2.0e-4)
 
 
+add_function_test(TestEvalFK, "test_replaced_fk_buffers", test_replaced_fk_buffers, get_test_devices())
 add_function_test(
     TestEvalFK,
     "test_heterogeneous_wide_articulations",

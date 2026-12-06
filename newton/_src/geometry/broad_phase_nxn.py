@@ -17,6 +17,7 @@ import warnings
 import numpy as np
 import warp as wp
 
+from ..core.launch import launch_cached
 from ..core.types import Devicelike
 from ..exceptions import NewtonWarning
 from .broad_phase_common import (
@@ -268,6 +269,8 @@ class BroadPhaseAllPairs:
     checking.
     """
 
+    _launch_cache = None
+
     def __init__(
         self,
         shape_world: wp.array[wp.int32] | np.ndarray,
@@ -433,10 +436,11 @@ class BroadPhaseAllPairs:
             n_filter = num_filter_pairs if num_filter_pairs is not None else filter_pairs.shape[0]
 
         # Launch with the precomputed number of kernel threads
-        wp.launch(
+        self._launch_cache = launch_cached(
+            self._launch_cache,
             _nxn_broadphase_kernel,
             dim=self.num_kernel_threads,
-            inputs=[
+            inputs=(
                 shape_lower,
                 shape_upper,
                 shape_gap,
@@ -454,8 +458,8 @@ class BroadPhaseAllPairs:
                 self._local_pairs,
                 filter_pairs_arr,
                 n_filter,
-            ],
-            outputs=[candidate_pair, candidate_pair_count, max_candidate_pair],
+            ),
+            outputs=(candidate_pair, candidate_pair_count, max_candidate_pair),
             device=device,
             record_tape=False,
         )
@@ -471,6 +475,8 @@ class BroadPhaseExplicit:
     The class checks for axis-aligned bounding box (AABB) overlaps between the specified geometry pairs,
     taking into account per-geometry cutoff distances.
     """
+
+    _launch_cache = None
 
     def _warn_large_pair_count(
         self,
@@ -567,10 +573,11 @@ class BroadPhaseExplicit:
                 f"({shape_lower.shape[0]}), got {shape_displacement.shape[0]}"
             )
 
-        wp.launch(
-            kernel=_nxn_broadphase_precomputed_pairs,
+        self._launch_cache = launch_cached(
+            self._launch_cache,
+            _nxn_broadphase_precomputed_pairs,
             dim=shape_pair_count,
-            inputs=[
+            inputs=(
                 shape_lower,
                 shape_upper,
                 shape_gap,
@@ -582,7 +589,7 @@ class BroadPhaseExplicit:
                 candidate_pair,
                 candidate_pair_count,
                 max_candidate_pair,
-            ],
+            ),
             device=device,
             record_tape=False,
         )

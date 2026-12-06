@@ -7,6 +7,7 @@ import warnings
 
 import warp as wp
 
+from ..core.launch import launch_cached
 from ..exceptions import NewtonDeprecationWarning
 from ..math import quat_decompose, transform_twist, velocity_at_point
 from .enums import BodyFlags, JointType
@@ -695,41 +696,52 @@ def eval_fk(
             )
             return
 
-    wp.launch(
-        kernel=eval_articulation_fk,
-        dim=num_articulations,
-        inputs=[
-            model.articulation_start,
-            model.articulation_end,
-            model._fk_joint_order,
-            model.articulation_count,
-            mask,
-            indices,
-            model.joint_articulation,
-            joint_q,
-            joint_qd,
-            model.joint_q_start,
-            model.joint_qd_start,
-            model.joint_type,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_X_p,
-            model.joint_X_c,
-            model.joint_axis,
-            model.joint_dof_dim,
-            model.body_com,
-            model.body_flags,
-            body_flag_filter,
-            joint_mask,
-        ],
-        outputs=[
-            state.body_q,
-            state.body_qd,
-        ],
-        device=model.device,
-        # Small blocks spread independent articulations across more SMs.
-        block_dim=16 if model.max_joints_per_articulation <= 4 else 8,
+    inputs = (
+        model.articulation_start,
+        model.articulation_end,
+        model._fk_joint_order,
+        model.articulation_count,
+        mask,
+        indices,
+        model.joint_articulation,
+        joint_q,
+        joint_qd,
+        model.joint_q_start,
+        model.joint_qd_start,
+        model.joint_type,
+        model.joint_parent,
+        model.joint_child,
+        model.joint_X_p,
+        model.joint_X_c,
+        model.joint_axis,
+        model.joint_dof_dim,
+        model.body_com,
+        model.body_flags,
+        body_flag_filter,
+        joint_mask,
     )
+    outputs = (state.body_q, state.body_qd)
+    # Small blocks spread independent articulations across more SMs.
+    block_dim = 16 if model.max_joints_per_articulation <= 4 else 8
+    if isinstance(state, State) and model.device.is_cuda:
+        state._fk_launch_cache = launch_cached(
+            state._fk_launch_cache,
+            eval_articulation_fk,
+            dim=num_articulations,
+            inputs=inputs,
+            outputs=outputs,
+            device=model.device,
+            block_dim=block_dim,
+        )
+    else:
+        wp.launch(
+            eval_articulation_fk,
+            dim=num_articulations,
+            inputs=inputs,
+            outputs=outputs,
+            device=model.device,
+            block_dim=block_dim,
+        )
 
 
 @wp.func
