@@ -2758,6 +2758,25 @@ def test_xpbd_body_pair_reduction_on_curved_support(test, device):
 
 
 class TestSolverXPBD(unittest.TestCase):
+    def test_small_cpu_particle_grid_wraparound(self):
+        """Match a large grid when interleaved contact clusters wrap onto the same buckets."""
+        builder = newton.ModelBuilder()
+        # The cell width is 0.1 m. Separate each cluster by 32 cells along x.
+        offsets = (-3.2, 0, 3.2)
+        for x, y, z in ((-0.02, 0, 0), (0.01, 0.02, 0.01), (0.03, -0.01, 0.02)):
+            for offset in offsets:
+                builder.add_particle((offset + x, y, z), wp.vec3(), 1.0, radius=0.05)
+        model = builder.finalize(device="cpu")
+        velocities = []
+        for grid in (model.particle_grid, wp.HashGrid(128, 128, 128, device="cpu")):
+            model.particle_grid = grid
+            state, dest = model.state(), model.state()
+            solver = newton.solvers.SolverXPBD(model)
+            solver.step(state, dest, model.control(), None, 1.0e-3)
+            velocities.append(dest.particle_qd.numpy().copy())
+        self.assertGreater(np.max(np.abs(velocities[0][:, :2])), 0.01)
+        np.testing.assert_array_equal(velocities[0], velocities[1])
+
     def test_restitution_is_disabled_by_default(self):
         """Keep restitution disabled by default without a deprecation warning."""
         model = newton.ModelBuilder().finalize()

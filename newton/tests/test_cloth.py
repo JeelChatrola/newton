@@ -9,6 +9,7 @@ import warp as wp
 
 import newton
 from newton import ParticleFlags
+from newton._src.solvers.semi_implicit.kernels_contact import eval_triangle_contact_forces
 from newton._src.utils import is_graph_capture_allocation_enabled
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -1199,7 +1200,39 @@ devices = get_test_devices(mode="basic")
 
 
 class TestCloth(unittest.TestCase):
-    pass
+    def test_cpu_triangle_contact_live_radius(self):
+        """Replay an inclined face contact with a changed radius and check its position and radius gradients."""
+        builder = newton.ModelBuilder()
+        normal = np.array([0.0, -0.6, 0.8], dtype=np.float32)
+        probe = np.array([0.25, 0.28, 0.21], dtype=np.float32) + 0.05 * normal
+        for pos in ((0, 0, 0), (1, 0, 0), (0, 0.8, 0.6), probe):
+            builder.add_particle(pos, wp.vec3(), 1.0, radius=0.01)
+        builder.add_triangle(0, 1, 2)
+        model = builder.finalize(device="cpu")
+        model.soft_contact_ke = 100.0
+        state = model.state()
+        with wp.ScopedCapture(device="cpu", apic=True) as capture:
+            state.particle_f.zero_()
+            eval_triangle_contact_forces(model, state, state.particle_f)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(state.particle_f.numpy(), 0.0)
+
+        model.particle_radius.assign(np.array([0.01, 0.01, 0.01, 0.1], dtype=np.float32))
+        wp.capture_launch(capture.graph)
+        expected = state.particle_f.numpy().copy()
+        np.testing.assert_allclose(expected[3], 5.0 * normal, atol=1e-5)
+        np.testing.assert_allclose(expected.sum(axis=0), 0.0, atol=1e-6)
+
+        state = model.state(requires_grad=True)
+        model.particle_radius.requires_grad = True
+        with wp.Tape() as tape:
+            eval_triangle_contact_forces(model, state, state.particle_f)
+        np.testing.assert_array_equal(state.particle_f.numpy(), expected)
+        seeds = np.zeros((4, 3), dtype=np.float32)
+        seeds[3] = normal
+        tape.backward(grads={state.particle_f: wp.array(seeds, dtype=wp.vec3, device="cpu")})
+        np.testing.assert_allclose(model.particle_radius.grad.numpy(), [0, 0, 0, 100], atol=1e-5)
+        np.testing.assert_allclose(state.particle_q.grad.numpy()[3], -100.0 * normal, atol=1e-4)
 
 
 tests_to_run = {

@@ -92,6 +92,45 @@ def eval_particle_contact(
     particle_f[i] += f
 
 
+@wp.func
+def _apply_triangle_contact(
+    p: wp.vec3,
+    q: wp.vec3,
+    r: wp.vec3,
+    pos: wp.vec3,
+    i: int,
+    j: int,
+    k: int,
+    particle_no: int,
+    collision_radius: float,
+    contact_stiffness: float,
+    f: wp.array[wp.vec3],
+):
+    bary = triangle_closest_point_barycentric(p, q, r, pos)
+    closest = p * bary[0] + q * bary[1] + r * bary[2]
+
+    diff = pos - closest
+    dist = wp.length(diff)
+
+    # early exit if no contact or degenerate case
+    if dist >= collision_radius or dist < 1e-6:
+        return
+
+    # contact normal (points from triangle to particle)
+    n = diff / dist
+
+    # penetration depth
+    penetration_depth = collision_radius - dist
+
+    # contact force
+    fn = contact_stiffness * penetration_depth * n
+
+    wp.atomic_add(f, particle_no, fn)
+    wp.atomic_add(f, i, -fn * bary[0])
+    wp.atomic_add(f, j, -fn * bary[1])
+    wp.atomic_add(f, k, -fn * bary[2])
+
+
 @wp.kernel
 def eval_triangle_contact(
     # idx : wp.array[int], # list of indices for colliding particles
@@ -122,30 +161,52 @@ def eval_triangle_contact(
     q = x[j]  # point one
     r = x[k]  # point two
 
-    bary = triangle_closest_point_barycentric(p, q, r, pos)
-    closest = p * bary[0] + q * bary[1] + r * bary[2]
+    _apply_triangle_contact(p, q, r, pos, i, j, k, particle_no, particle_radius[particle_no], contact_stiffness, f)
 
-    diff = pos - closest
-    dist = wp.length(diff)
 
-    # early exit if no contact or degenerate case
-    collision_radius = particle_radius[particle_no]
-    if dist >= collision_radius or dist < 1e-6:
-        return
+@wp.kernel(enable_backward=False)
+def eval_triangle_contact_cpu(
+    num_particles: int,
+    x: wp.array[wp.vec3],
+    v: wp.array[wp.vec3],
+    indices: wp.array2d[int],
+    materials: wp.array2d[float],
+    particle_radius: wp.array[float],
+    contact_stiffness: float,
+    f: wp.array[wp.vec3],
+):
+    face = wp.tid()
+    i = indices[face, 0]
+    j = indices[face, 1]
+    k = indices[face, 2]
+    p = x[i]
+    q = x[j]
+    r = x[k]
+    lo = wp.min(p, wp.min(q, r))
+    hi = wp.max(p, wp.max(q, r))
+    # Roundoff in the barycentric reconstruction can put the closest point just outside the bounds.
+    pad = 1.0e-6 * wp.max(wp.max(wp.abs(lo)), wp.max(wp.abs(hi)))
+    lo = lo - wp.vec3(pad)
+    hi = hi + wp.vec3(pad)
+    # Keep nearly singular triangles and extreme coordinates on the narrow-phase path.
+    ab = q - p
+    ac = r - p
+    edge_sq = wp.max(wp.length_sq(ab), wp.length_sq(ac))
+    area_sq = wp.length_sq(wp.cross(ab, ac))
+    cull = wp.isfinite(area_sq) and area_sq > wp.max(1.0e-30, 1.0e-6 * edge_sq * edge_sq)
+    # Far beyond the edge length, the point projections can lose the difference between two vertices.
+    max_gap = 1024.0 * wp.sqrt(edge_sq)
 
-    # contact normal (points from triangle to particle)
-    n = diff / dist
-
-    # penetration depth
-    penetration_depth = collision_radius - dist
-
-    # contact force
-    fn = contact_stiffness * penetration_depth * n
-
-    wp.atomic_add(f, particle_no, fn)
-    wp.atomic_add(f, i, -fn * bary[0])
-    wp.atomic_add(f, j, -fn * bary[1])
-    wp.atomic_add(f, k, -fn * bary[2])
+    # Visit particles in the original order so force accumulation remains reproducible.
+    for particle in range(num_particles):
+        pos = x[particle]
+        radius = particle_radius[particle]
+        if cull:
+            gap = wp.max(wp.max(lo - pos), wp.max(pos - hi))
+            if gap > radius and gap < max_gap and wp.isfinite(pos):
+                continue
+        if particle != i and particle != j and particle != k:
+            _apply_triangle_contact(p, q, r, pos, i, j, k, particle, radius, contact_stiffness, f)
 
 
 @wp.kernel
@@ -626,9 +687,15 @@ def eval_particle_contact_forces(model: Model, state: State, particle_f: wp.arra
 
 def eval_triangle_contact_forces(model: Model, state: State, particle_f: wp.array):
     if model.tri_count and model.particle_count:
+        cpu_forward = (
+            model.device.is_cpu
+            and not state.requires_grad
+            and not particle_f.requires_grad
+            and not model.particle_radius.requires_grad
+        )
         wp.launch(
-            kernel=eval_triangle_contact,
-            dim=model.tri_count * model.particle_count,
+            kernel=eval_triangle_contact_cpu if cpu_forward else eval_triangle_contact,
+            dim=model.tri_count if cpu_forward else model.tri_count * model.particle_count,
             inputs=[
                 model.particle_count,
                 state.particle_q,

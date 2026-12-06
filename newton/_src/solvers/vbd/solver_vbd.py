@@ -62,10 +62,12 @@ from .particle_vbd_kernels import (
     # Planar DAT (Divide and Truncate) kernels
     apply_planar_truncation_parallel_by_collision,
     apply_truncation_ts,
+    apply_unconstrained_color,
     build_particle_body_contact_adjacency_active,
     # Solver kernels (particle VBD)
     forward_step,
     gather_particle_body_contact_force_and_hessian,
+    initialize_unconstrained_positions,
     make_solve_elasticity_tile,
     reset_particle_state,
     scatter_particle_body_contact_force_and_hessian,
@@ -3584,14 +3586,6 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.particle_count == 0:
             return
 
-        # Without DAT, use the step-start particle positions as a fixed reference for
-        # all VBD iterations. particle_displacements accumulates the inertial displacement
-        # and VBD corrections, so the current iterate is reference + displacement.
-        # Active DAT schedules establish this reference at collision-detection checkpoints.
-        if not self.rigid_soft_enable_dat and not self.particle_enable_self_contact:
-            self.pos_prev_collision_detection.assign(state_in.particle_q)
-            self.particle_displacements.zero_()
-
         wp.launch(
             kernel=forward_step,
             inputs=[
@@ -3612,7 +3606,21 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             device=self.device,
         )
 
-        self._penetration_free_truncation(state_in, contacts)
+        if not self.rigid_soft_enable_dat and not self.particle_enable_self_contact:
+            # Forward integration writes every displacement, including fixed vertices.
+            wp.launch(
+                initialize_unconstrained_positions,
+                dim=model.particle_count,
+                inputs=[
+                    state_in.particle_q,
+                    self.particle_displacements,
+                    self.pos_prev_collision_detection,
+                    self.truncation_ts,
+                ],
+                device=self.device,
+            )
+        else:
+            self._penetration_free_truncation(state_in, contacts)
 
     def _refresh_rigid_contact_state(
         self, contacts: Contacts | None, refresh: bool, *, restore_history: bool = False
@@ -4423,7 +4431,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     ],
                     device=self.device,
                 )
-            self._penetration_free_truncation(state_in, contacts)
+            if self.particle_enable_self_contact or (self.rigid_soft_enable_dat and contacts is not None):
+                self._penetration_free_truncation(state_in, contacts)
+            else:
+                # Only this color changed. Publish its positions after the solve so all
+                # same-color neighbors still see the same inputs for this sweep.
+                group = model.particle_color_groups[color]
+                wp.launch(
+                    apply_unconstrained_color,
+                    dim=group.size,
+                    inputs=[group, self.pos_prev_collision_detection, self.particle_displacements, state_in.particle_q],
+                    device=self.device,
+                )
 
         wp.copy(state_out.particle_q, state_in.particle_q)
 

@@ -3073,6 +3073,21 @@ class SolverSteel(SolverBase, CouplingInterface):
             else ()
         )
         self._setup_propagation(model)
+        # All accepted contacts between free bodies and static or prescribed geometry
+        # are assigned to free-body rows (or to propagation rows).
+        self._dense_contact_sizes = self._size_groups
+        if self._size_groups == [6] and 6 in self._free_body_inertia_sizes:
+            self._dense_contact_sizes = ()
+        self._dense_rows_possible = bool(
+            self._dense_contact_sizes
+            or self._distance_limit_count
+            or self._joint_limit_sizes
+            or self._has_drive_rows
+            or self._enable_joint_velocity_limits
+            or self._enable_joint_friction
+            or self._mimic_count
+            or self._connect_count
+        )
         self._articulation_constraint_max = self._requested_dense_max_constraints
         self._setup_diagonal_mass(model)
         self._setup_sparse_diagonal(model)
@@ -8427,8 +8442,8 @@ class SolverSteel(SolverBase, CouplingInterface):
             self._ws_contact_streams[contacts] = stream
         return stream
 
-    def _solve_matrix_free(self, state_in: State, state_aug: State, contacts: Contacts | None, dt: float) -> None:
-        """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
+    def _prepare_dense_response(self, dt: float) -> None:
+        """Prepare effective masses and right-hand sides of dense rows."""
         model = self.model
         if self._paired_response_primary_size is not None:
             # One kernel writes both components' world rows and the diagonal.
@@ -8511,6 +8526,12 @@ class SolverSteel(SolverBase, CouplingInterface):
             outputs=[self._rhs],
             device=model.device,
         )
+
+    def _solve_matrix_free(self, state_in: State, state_aug: State, contacts: Contacts | None, dt: float) -> None:
+        """Build the matrix-free responses and right-hand sides and run the fused solve into ``v_out``."""
+        model = self.model
+        if self._dense_rows_possible:
+            self._prepare_dense_response(dt)
         if self._has_free_rigid_bodies:
             self._mf_pgs_setup(state_aug, dt)
             wp.launch(
@@ -8619,7 +8640,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 outputs=[self._rhs],
                 device=model.device,
             )
-        else:
+        elif self._dense_contact_sizes:
             wp.launch(
                 apply_world_contact_restitution,
                 dim=self._world_count * self._articulation_constraint_max,
@@ -9908,7 +9929,8 @@ class SolverSteel(SolverBase, CouplingInterface):
 
     def _patch_row_arrays(self):
         """Yield ``(route, row_parent, row_mu, impulses)`` of each row family that can hold contact rows."""
-        yield 0, self._row_parent, self._row_mu, self._impulses
+        if self._dense_contact_sizes:
+            yield 0, self._row_parent, self._row_mu, self._impulses
         if self._has_free_rigid_bodies:
             yield 1, self._mf_row_parent, self._mf_row_mu, self._mf_impulses
         if self._propagation_active:
@@ -10703,43 +10725,44 @@ class SolverSteel(SolverBase, CouplingInterface):
             )
             if self._ordered_rows:
                 self._assign_contact_slots_by_world(contacts, mf_slot_counter, mf_first_rejected_slot)
-            wp.launch(
-                prepare_world_contact_rows,
-                dim=contact_build_threads,
-                inputs=[
-                    *contact_geometry,
-                    self._contact_world,
-                    self._contact_slot,
-                    self._contact_art_a,
-                    self._contact_art_b,
-                    self._contact_path,
-                    self._contact_slots_needed,
-                    model.shape_body,
-                    state_in.body_q,
-                    state_aug._body_v_s,
-                    contacts.rigid_contact_surface_velocity,
-                    self._prescribed_articulation,
-                    self._articulation_origin,
-                    self._shape_mu,
-                    model.shape_material_friction_mode,
-                    self._shape_restitution,
-                    self._friction_patches.view,
-                    *self._contact_anchor_args,
-                    self._rebound_velocity_threshold,
-                    recovery_phi,
-                    self._rigid_body_max_depenetration_velocity,
-                ],
-                outputs=[
-                    self._row_type,
-                    self._row_parent,
-                    self._row_mu,
-                    self._phi,
-                    self._target_velocity,
-                    self._row_rebound_velocity,
-                    self._row_max_depenetration_velocity,
-                ],
-                device=model.device,
-            )
+            if self._dense_contact_sizes:
+                wp.launch(
+                    prepare_world_contact_rows,
+                    dim=contact_build_threads,
+                    inputs=[
+                        *contact_geometry,
+                        self._contact_world,
+                        self._contact_slot,
+                        self._contact_art_a,
+                        self._contact_art_b,
+                        self._contact_path,
+                        self._contact_slots_needed,
+                        model.shape_body,
+                        state_in.body_q,
+                        state_aug._body_v_s,
+                        contacts.rigid_contact_surface_velocity,
+                        self._prescribed_articulation,
+                        self._articulation_origin,
+                        self._shape_mu,
+                        model.shape_material_friction_mode,
+                        self._shape_restitution,
+                        self._friction_patches.view,
+                        *self._contact_anchor_args,
+                        self._rebound_velocity_threshold,
+                        recovery_phi,
+                        self._rigid_body_max_depenetration_velocity,
+                    ],
+                    outputs=[
+                        self._row_type,
+                        self._row_parent,
+                        self._row_mu,
+                        self._phi,
+                        self._target_velocity,
+                        self._row_rebound_velocity,
+                        self._row_max_depenetration_velocity,
+                    ],
+                    device=model.device,
+                )
             if sparse_size is not None:
                 # Factor-coordinate responses of the branched group and physical responses of
                 # free-body endpoints, one lane group per contact; no Jacobian is stored.
@@ -10789,7 +10812,7 @@ class SolverSteel(SolverBase, CouplingInterface):
             elif self._compact_contact_jacobian or self._sparse_diagonal_contact_solve:
                 # Small articulations: one lane per (row, DOF) of each contact.
                 contact_jacobian_workers = min(contacts.rigid_contact_max, _CONTACT_JACOBIAN_WORKER_CAP)
-                for size in self._size_groups:
+                for size in self._dense_contact_sizes:
                     if size == self._sparse_diagonal_response_size:
                         continue
                     wp.launch(
@@ -10824,7 +10847,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                         state_in, state_aug, contacts, contact_jacobian_workers, contact_build_threads
                     )
             else:
-                for size in self._size_groups:
+                for size in self._dense_contact_sizes:
                     wp.launch(
                         populate_world_J_for_size,
                         dim=contact_build_threads,

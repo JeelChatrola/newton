@@ -1,1 +1,1 @@
-Speed up rigid body and cloth construction, deformable mesh coloring and adjacency, state and control creation, collision detection, and initialization of replicated Steel worlds. Existing simulation calls use these improvements automatically.
+Speed up rigid body and cloth construction, mesh coloring and adjacency, state and control allocation, collision queries, and repeated CUDA forward kinematics. Reduce per-step work for XPBD, VBD, CPU semi-implicit cloth, and Steel free-body contacts. Replicated Steel models also initialize faster.

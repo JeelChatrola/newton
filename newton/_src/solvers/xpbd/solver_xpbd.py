@@ -441,6 +441,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 outputs=[
                     new_body_q,
                     new_body_qd,
+                    None if state_in.requires_grad else body_deltas,
+                    None if state_in.requires_grad else rigid_contact_inv_weight,
                 ],
                 device=model.device,
             )
@@ -608,7 +610,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                 body_q = state_out.body_q
                 body_qd = state_out.body_qd
 
-                body_deltas = wp.empty_like(state_out.body_qd)
+                body_deltas = wp.zeros_like(state_out.body_qd)
 
                 body_f_tmp = state_in.body_f
                 if model.joint_count:
@@ -677,11 +679,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             for i in range(self.iterations):
                 with wp.ScopedTimer(f"iteration_{i}", False):
-                    if model.body_count:
-                        if requires_grad and i > 0:
-                            body_deltas = wp.zeros_like(body_deltas)
-                        else:
-                            body_deltas.zero_()
+                    if model.body_count and requires_grad and i > 0:
+                        body_deltas = wp.zeros_like(body_deltas)
 
                     if model.particle_count:
                         if requires_grad and i > 0:
@@ -831,7 +830,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                     # Solve rigid contact constraints
                     if model.body_count and contacts is not None:
-                        if self.rigid_contact_con_weighting:
+                        if self.rigid_contact_con_weighting and requires_grad and i > 0:
                             rigid_contact_inv_weight.zero_()
 
                         if restitution_contact_active is not None:
@@ -949,8 +948,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                     if model.joint_count:
                         if requires_grad:
                             body_deltas = wp.zeros_like(body_deltas)
-                        else:
-                            body_deltas.zero_()
 
                         wp.launch(
                             kernel=solve_body_joints,
@@ -1076,11 +1073,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             device=model.device,
                         )
 
-                        if model.body_count:
-                            if requires_grad:
-                                body_deltas = wp.zeros_like(body_deltas)
-                            else:
-                                body_deltas.zero_()
+                        if model.body_count and requires_grad:
+                            body_deltas = wp.zeros_like(body_deltas)
 
                         wp.launch(
                             kernel=solve_tendon_stretch,
@@ -1120,8 +1114,6 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             body_q, body_qd = self._apply_body_deltas(model, state_in, state_out, body_deltas, dt)
                             if requires_grad:
                                 body_deltas = wp.zeros_like(body_deltas)
-                            else:
-                                body_deltas.zero_()
 
                         wp.launch(
                             kernel=solve_tendon_slip,

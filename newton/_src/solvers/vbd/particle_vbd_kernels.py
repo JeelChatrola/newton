@@ -2013,6 +2013,31 @@ def apply_planar_truncation_parallel_by_collision(
 
 
 @wp.kernel
+def initialize_unconstrained_positions(
+    pos: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    reference: wp.array[wp.vec3],
+    truncation_ts: wp.array[float],
+):
+    particle = wp.tid()
+    start = pos[particle]
+    reference[particle] = start
+    truncation_ts[particle] = 1.0
+    pos[particle] = start + displacement[particle]
+
+
+@wp.kernel
+def apply_unconstrained_color(
+    particle_ids: wp.array[int],
+    reference: wp.array[wp.vec3],
+    displacement: wp.array[wp.vec3],
+    pos: wp.array[wp.vec3],
+):
+    particle = particle_ids[wp.tid()]
+    pos[particle] = reference[particle] + displacement[particle]
+
+
+@wp.kernel
 def apply_truncation_ts(
     pos: wp.array[wp.vec3],
     displacement_in: wp.array[wp.vec3],

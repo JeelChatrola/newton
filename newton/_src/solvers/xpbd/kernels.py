@@ -774,8 +774,23 @@ def apply_body_deltas(
     # outputs
     q_out: wp.array[wp.transform],
     qd_out: wp.array[wp.spatial_vector],
+    next_deltas: wp.array[wp.spatial_vector],
+    next_inv_weights: wp.array[float],
 ):
     tid = wp.tid()
+    # Each thread consumes only its own row. Recycle its scratch in the same
+    # launch for non-differentiable solves. The tape path keeps its inputs.
+    delta = deltas[tid]
+    weight = 1.0
+    if constraint_inv_weights:
+        inv_weight = constraint_inv_weights[tid]
+        if inv_weight > 0.0:
+            weight = 1.0 / inv_weight
+    if next_deltas:
+        next_deltas[tid] = wp.spatial_vector()
+    if next_inv_weights:
+        next_inv_weights[tid] = 0.0
+
     inv_m = body_inv_m[tid]
     if inv_m == 0.0:
         q_out[tid] = q_in[tid]
@@ -784,19 +799,12 @@ def apply_body_deltas(
     inv_I = body_inv_I[tid]
 
     tf = q_in[tid]
-    delta = deltas[tid]
 
     v0 = wp.spatial_top(qd_in[tid])
     w0 = wp.spatial_bottom(qd_in[tid])
 
     p0 = wp.transform_get_translation(tf)
     q0 = wp.transform_get_rotation(tf)
-
-    weight = 1.0
-    if constraint_inv_weights:
-        inv_weight = constraint_inv_weights[tid]
-        if inv_weight > 0.0:
-            weight = 1.0 / inv_weight
 
     dp = wp.spatial_top(delta) * (inv_m * weight)
     dq = wp.spatial_bottom(delta) * weight

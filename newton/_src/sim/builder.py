@@ -16695,7 +16695,9 @@ class ModelBuilder:
 
             # hash-grid for particle interactions
             if self.particle_count > 1 and m.particle_max_radius > 0.0:
-                m.particle_grid = wp.HashGrid(128, 128, 128)
+                # CPU rebuilds clear every bucket, even when the model has few particles.
+                grid_dim = 32 if m.device.is_cpu and self.particle_count <= 4096 else 128
+                m.particle_grid = wp.HashGrid(grid_dim, grid_dim, grid_dim)
             else:
                 m.particle_grid = None
 
