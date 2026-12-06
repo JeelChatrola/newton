@@ -474,8 +474,9 @@ def parse_urdf(
         xyz = origin.get("xyz") or "0 0 0"
         rpy = origin.get("rpy") or "0 0 0"
         xyz = [float(x) * scale for x in xyz.split()]
-        rpy = [float(x) for x in rpy.split()]
-        return wp.transform(xyz, wp.quat_rpy(*rpy))
+        if rpy == "0 0 0":
+            return wp.transform(xyz, wp.quat_identity())
+        return wp.transform(xyz, wp.quat_rpy(*(float(x) for x in rpy.split())))
 
     def parse_shapes(link: int, geoms, density, incoming_xform=None, visible=True, just_visual=False):
         shape_cfg = builder.default_shape_cfg.copy()
@@ -729,34 +730,44 @@ def parse_urdf(
             parse_visuals_as_colliders=parse_visuals_as_colliders,
         )
 
-        parse_shapes(link, colliders, density=default_shape_density, visible=show_colliders)
-        m = builder.body_mass[link]
-        el_inertia = urdf_link.find("inertial")
-        if not ignore_inertial_definitions and el_inertia is not None:
+        el_inertia = None if ignore_inertial_definitions else urdf_link.find("inertial")
+        el_mass = None if el_inertia is None else el_inertia.find("mass")
+        el_i_m = None if el_inertia is None else el_inertia.find("inertia")
+        collider_density = default_shape_density
+        # The authored tensor and mass replace the aggregate of all solid primitives.
+        # Keep geometry-based validation for shells and meshes, and preserve the
+        # supplied density for custom builders and site configurations.
+        if (
+            el_mass is not None
+            and el_i_m is not None
+            and type(builder) is ModelBuilder
+            and builder.default_shape_cfg.is_solid
+            and not builder.default_shape_cfg.is_site
+            and all(collider.find("geometry/mesh") is None for collider in colliders)
+        ):
+            collider_density = 0.0
+        parse_shapes(link, colliders, density=collider_density, visible=show_colliders)
+        if el_inertia is not None:
             # overwrite inertial parameters if defined
             inertial_frame = parse_transform(el_inertia)
             com = inertial_frame.p
             builder.body_com[link] = com
-            I_m = np.zeros((3, 3))
-            el_i_m = el_inertia.find("inertia")
             if el_i_m is not None:
-                I_m[0, 0] = float(el_i_m.get("ixx", 0)) * scale**2
-                I_m[1, 1] = float(el_i_m.get("iyy", 0)) * scale**2
-                I_m[2, 2] = float(el_i_m.get("izz", 0)) * scale**2
-                I_m[0, 1] = float(el_i_m.get("ixy", 0)) * scale**2
-                I_m[0, 2] = float(el_i_m.get("ixz", 0)) * scale**2
-                I_m[1, 2] = float(el_i_m.get("iyz", 0)) * scale**2
-                I_m[1, 0] = I_m[0, 1]
-                I_m[2, 0] = I_m[0, 2]
-                I_m[2, 1] = I_m[1, 2]
-                rot = wp.quat_to_matrix(inertial_frame.q)
-                I_m = rot @ wp.mat33(I_m) @ wp.transpose(rot)
+                # Copy the symmetric tensor in its authored frame. Most URDFs
+                # already use body-aligned inertial axes.
+                scale_sq = scale**2
+                ixx, iyy, izz, ixy, ixz, iyz = (
+                    float(el_i_m.get(field, 0)) * scale_sq for field in ("ixx", "iyy", "izz", "ixy", "ixz", "iyz")
+                )
+                I_m = wp.mat33(ixx, ixy, ixz, ixy, iyy, iyz, ixz, iyz, izz)
+                if tuple(inertial_frame.q) != (0.0, 0.0, 0.0, 1.0) or not np.isfinite(np.asarray(I_m)).all():
+                    rot = wp.quat_to_matrix(inertial_frame.q)
+                    I_m = rot @ I_m @ wp.transpose(rot)
                 builder.body_inertia[link] = I_m
                 if any(x for x in I_m):
                     builder.body_inv_inertia[link] = wp.inverse(I_m)
                 else:
                     builder.body_inv_inertia[link] = I_m
-            el_mass = el_inertia.find("mass")
             if el_mass is not None:
                 m = float(el_mass.get("value", 0))
                 builder.body_mass[link] = m
