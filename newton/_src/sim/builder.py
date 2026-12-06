@@ -4849,7 +4849,18 @@ class ModelBuilder:
             rotated_rows = rows[rotated_copies].astype(np.float32, copy=False)
             rows[rotated_copies] = quat_rotate_rows(moved_xforms[rotated, None, 3:], rotated_rows)
 
-        counts = self._builder_merge_counts(builder)
+        # A distinct, previously replicated template may already have packed
+        # columns. Subclasses can override attribute or count access.
+        source_arrays = (
+            builder._array_backed_attributes
+            if array_backed and type(builder) is ModelBuilder and builder is not self
+            else {}
+        )
+        if source_arrays:
+            with builder._raw_array_access():
+                counts = self._builder_merge_counts(builder)
+        else:
+            counts = self._builder_merge_counts(builder)
         self._validate_builder_merge(builder, set(counts))
         # Values can change without a schema change, so check them before copying entities.
         for full_key, attr in builder.custom_attributes.items():
@@ -4862,13 +4873,24 @@ class ModelBuilder:
         self._copy_shape_filters(builder, worlds, start_arrays["shape"])
 
         array_starts = {}
+        packed_source = {}
+
+        def source_column(name: str) -> Sequence[Any] | np.ndarray:
+            return packed_source[name] if name in packed_source else getattr(builder, name)
+
         if array_backed:
             for attr, warp_dtype in _ARRAY_BACKED_ATTRIBUTE_DTYPES.items():
                 spec = attribute_specs.get(attr)
                 if spec is None or spec.compaction_policy != "generic":
                     continue
                 prefix_values = getattr(self, attr)
-                source_values = getattr(builder, attr)
+                source_storage = source_arrays.get(attr)
+                if source_storage is not None:
+                    data, descriptor = source_storage
+                    source_values = _packed_array_backed_list(data, descriptor)
+                    packed_source[attr] = source_values
+                else:
+                    source_values = getattr(builder, attr)
                 prefix_count = len(prefix_values)
                 source_count = len(source_values)
                 if not prefix_count and not source_count:
@@ -4884,7 +4906,8 @@ class ModelBuilder:
                     source = np.asarray(source_values)
                     dtypes.append(source.dtype)
                     element_shape = source.shape[1:]
-                    descriptor = _describe_array_backed_list(source_values[0])
+                    if source_storage is None:
+                        descriptor = _describe_array_backed_list(source_values[0])
                 else:
                     existing = self._array_backed_attributes.get(attr)
                     descriptor = existing[1] if existing is not None else _describe_array_backed_list(prefix_values[0])
@@ -4956,7 +4979,7 @@ class ModelBuilder:
         attribute_specs.pop("particle_q")
         if counts["particle"]:
             self.particle_max_velocity = builder.particle_max_velocity
-            particle_q = np.tile(np.asarray(builder.particle_q, dtype=np.float32), (copy_count, 1))
+            particle_q = np.tile(np.asarray(source_column("particle_q"), dtype=np.float32), (copy_count, 1))
             if not translations_only:
                 rotate_copies(particle_q)
             particle_q += np.repeat(offsets, counts["particle"], axis=0)
@@ -4968,7 +4991,7 @@ class ModelBuilder:
         if not translations_only:
             # tet_poses stores inverse(Dm), which becomes inverse(Dm) R^T: its rows rotate like vectors.
             for attr, warp_type in (("particle_qd", wp.vec3f), ("tet_poses", wp.mat33f)):
-                source = getattr(builder, attr)
+                source = source_column(attr)
                 if len(source) == 0:
                     continue
                 attribute_specs.pop(attr)
@@ -4994,7 +5017,7 @@ class ModelBuilder:
         if "shape_transform" not in array_starts:
             self.shape_transform.extend(source_list("shape_transform") * copy_count)
         if counts["shape"] and len(moved_copies):
-            static_shapes = np.flatnonzero(np.asarray(builder.shape_body, dtype=np.int64) == -1)
+            static_shapes = np.flatnonzero(np.asarray(source_column("shape_body"), dtype=np.int64) == -1)
             if len(static_shapes):
                 source = pack_transforms([builder.shape_transform[shape] for shape in static_shapes.tolist()])
                 transformed = transform_multiply_rows(moved_xforms[:, None], source[None])
@@ -5057,16 +5080,16 @@ class ModelBuilder:
         joint_X_p_start = array_starts.get("joint_X_p", int(bases["joint"]))
         if "joint_X_p" not in array_starts:
             self.joint_X_p.extend(source_list("joint_X_p") * copy_count)
-        joint_q_source = np.asarray(builder.joint_q, dtype=np.float32)
+        joint_q_source = np.asarray(source_column("joint_q"), dtype=np.float32)
         joint_q = np.tile(joint_q_source, copy_count)
         # joint_qd is parent-frame. Free-root twists use the same rotation as joint_q
         # (xform conjugated by joint_X_p). Other joint velocities are unchanged.
-        joint_qd_source = np.asarray(builder.joint_qd, dtype=np.float32)
+        joint_qd_source = np.asarray(source_column("joint_qd"), dtype=np.float32)
         joint_qd = np.tile(joint_qd_source, copy_count)
         # float64 keeps the targets of joints that are not moved exact.
-        joint_target_q_source = np.asarray(builder.joint_target_q, dtype=np.float64)
+        joint_target_q_source = np.asarray(source_column("joint_target_q"), dtype=np.float64)
         joint_target_q = np.tile(joint_target_q_source, copy_count)
-        joint_target_qd = np.tile(np.asarray(builder.joint_target_qd, dtype=np.float64), copy_count)
+        joint_target_qd = np.tile(np.asarray(source_column("joint_target_qd"), dtype=np.float64), copy_count)
         if counts["joint"] and len(moved_copies):
             joint_types = np.asarray(builder.joint_type, dtype=np.int64)
             joint_parents = np.asarray(builder.joint_parent, dtype=np.int64)
@@ -5121,7 +5144,7 @@ class ModelBuilder:
 
         attribute_specs.pop("body_q")
         if counts["body"]:
-            body_q_source = pack_transforms(builder.body_q)
+            body_q_source = pack_transforms(source_column("body_q"))
             body_q = np.tile(body_q_source, (copy_count, 1))
             if translations_only:
                 if np.any(offsets):
@@ -5141,7 +5164,7 @@ class ModelBuilder:
         # left bit-exact.
         attribute_specs.pop("body_qd")
         if counts["body"]:
-            body_qd = np.tile(pack_warp_values(builder.body_qd, wp.spatial_vectorf), (copy_count, 1))
+            body_qd = np.tile(pack_warp_values(source_column("body_qd"), wp.spatial_vectorf), (copy_count, 1))
             if np.any(rotated):
                 # Shaped (copy, body, linear/angular, 3); fancy indexing copies, so write back.
                 twists = body_qd.reshape((copy_count, -1, 2, 3))
@@ -5157,7 +5180,9 @@ class ModelBuilder:
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
                 continue
-            source_values = getattr(builder, attr)
+            if attr in array_starts and spec.references is None:
+                continue
+            source_values = source_column(attr)
             if len(source_values) == 0:
                 continue
             destination = getattr(self, attr)
@@ -18532,6 +18557,19 @@ def _describe_array_backed_list(element: Any) -> _ArrayBackedListDescriptor:
     if isinstance(element, np.ndarray):
         return ("ndarray", None)
     return ("scalar", None)
+
+
+def _packed_array_backed_list(value: np.ndarray, descriptor: _ArrayBackedListDescriptor) -> np.ndarray:
+    """Read a replicated template as NumPy would read its public list."""
+    kind, detail = descriptor
+    if kind == "ctypes":
+        element = np.asarray(detail())
+        return value.astype(element.dtype, copy=False).reshape((len(value), *element.shape))
+    if kind == "ndarray" or value.dtype in (np.dtype(float), np.dtype(int), np.dtype(bool)):
+        return value
+    # For other dtypes, list materialization can promote scalars or infer a
+    # numeric dtype from object storage. Preserve that inference on nested copies.
+    return np.asarray(value.tolist())
 
 
 def _materialize_array_backed_list(value: np.ndarray, descriptor: _ArrayBackedListDescriptor) -> list[Any]:

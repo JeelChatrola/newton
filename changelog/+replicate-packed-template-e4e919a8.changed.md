@@ -1,0 +1,1 @@
+Speed up `ModelBuilder.replicate()` when its source is a previously replicated model by copying packed numeric columns directly. Public builder fields retain their list representation and element types.

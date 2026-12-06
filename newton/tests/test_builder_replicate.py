@@ -1109,6 +1109,42 @@ class TestModelBuilderReplicate(unittest.TestCase):
         with self.assertRaisesRegex(AttributeError, "_missing_internal_attribute"):
             _ = DerivedBuilder().my_property
 
+    def test_nested_replicate_reads_packed_template_columns(self):
+        """Nested copies preserve public element types, precision and independent ownership."""
+        unit = self._make_source()
+
+        def make_template():
+            template = ModelBuilder()
+            # A Python row widens the backing array; the public Warp vector
+            # rounds the prefix to float32 on access.
+            template.add_particle([1.0000000001, 2.0, 3.0], wp.vec3(), 1.0)
+            template.replicate(unit, 2, separate_worlds=False)
+            template.particle_mass[0] = 3.0
+            return template
+
+        packed = make_template()
+        public = make_template()
+        for name in tuple(public._array_backed_attributes):
+            getattr(public, name)
+        copies = [None, wp.transform((2.0, 0.5, -1.0), wp.quat_rpy(0.4, -0.2, 0.1))]
+        result = ModelBuilder()
+        result.replicate(packed, 2, xforms=copies)
+        reference = ModelBuilder()
+        reference.replicate(public, 2, xforms=copies)
+        self.assertIn("body_inertia", packed._array_backed_attributes)
+        self.assertIn("particle_q", packed._array_backed_attributes)
+        self.assertEqual(result._array_backed_attributes.keys(), reference._array_backed_attributes.keys())
+        for name, (values, descriptor) in result._array_backed_attributes.items():
+            with self.subTest(column=name):
+                expected, expected_descriptor = reference._array_backed_attributes[name]
+                self.assertEqual(descriptor, expected_descriptor)
+                self.assertEqual(values.dtype, expected.dtype)
+                np.testing.assert_array_equal(values, expected)
+
+        result.particle_q[0][0] = -5.0
+        self.assertEqual(packed.particle_q[0][0], 1.0)
+        self.assertIsInstance(result.particle_q[0], wp.vec3)
+
     def test_ctypes_materialization_converts_wider_array_dtype(self):
         """Convert wider backing values before reconstructing Warp ctypes elements."""
         source = ModelBuilder()
