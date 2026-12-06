@@ -761,47 +761,34 @@ def apply_particle_deltas(
 
 
 @wp.func
+def _body_delta_weight(tid: int, constraint_inv_weights: wp.array[float]):
+    if constraint_inv_weights:
+        inv_weight = constraint_inv_weights[tid]
+        if inv_weight > 0.0:
+            return 1.0 / inv_weight
+    return 1.0
+
+
+@wp.func
 def _apply_body_delta_row(
     tid: int,
-    q_in: wp.array[wp.transform],
-    qd_in: wp.array[wp.spatial_vector],
+    tf: wp.transform,
+    qd: wp.spatial_vector,
     body_com: wp.array[wp.vec3],
     body_I: wp.array[wp.mat33],
     body_inv_m: wp.array[float],
     body_inv_I: wp.array[wp.mat33],
-    deltas: wp.array[wp.spatial_vector],
-    constraint_inv_weights: wp.array[float],
+    delta: wp.spatial_vector,
+    weight: float,
     dt: float,
-    # outputs
-    q_out: wp.array[wp.transform],
-    qd_out: wp.array[wp.spatial_vector],
-    next_deltas: wp.array[wp.spatial_vector],
-    next_inv_weights: wp.array[float],
 ):
-    # Each thread consumes only its own row. Recycle its scratch in the same
-    # launch for non-differentiable solves. The tape path keeps its inputs.
-    delta = deltas[tid]
-    weight = 1.0
-    if constraint_inv_weights:
-        inv_weight = constraint_inv_weights[tid]
-        if inv_weight > 0.0:
-            weight = 1.0 / inv_weight
-    if next_deltas:
-        next_deltas[tid] = wp.spatial_vector()
-    if next_inv_weights:
-        next_inv_weights[tid] = 0.0
-
     inv_m = body_inv_m[tid]
     if inv_m == 0.0:
-        q_out[tid] = q_in[tid]
-        qd_out[tid] = qd_in[tid]
-        return
+        return tf, qd
     inv_I = body_inv_I[tid]
 
-    tf = q_in[tid]
-
-    v0 = wp.spatial_top(qd_in[tid])
-    w0 = wp.spatial_bottom(qd_in[tid])
+    v0 = wp.spatial_top(qd)
+    w0 = wp.spatial_bottom(qd)
 
     p0 = wp.transform_get_translation(tf)
     q0 = wp.transform_get_rotation(tf)
@@ -825,13 +812,11 @@ def _apply_body_delta_row(
     p1 = x_com + dp * dt
     p1 -= wp.quat_rotate(q1, com)
 
-    q_out[tid] = wp.transform(p1, q1)
-
     # update linear and angular velocity
     v1 = v0 + dp
     w1 = w0 + dw1
 
-    qd_out[tid] = wp.spatial_vector(v1, w1)
+    return wp.transform(p1, q1), wp.spatial_vector(v1, w1)
 
 
 @wp.kernel
@@ -851,22 +836,18 @@ def apply_body_deltas(
     next_deltas: wp.array[wp.spatial_vector],
     next_inv_weights: wp.array[float],
 ):
-    _apply_body_delta_row(
-        wp.tid(),
-        q_in,
-        qd_in,
-        body_com,
-        body_I,
-        body_inv_m,
-        body_inv_I,
-        deltas,
-        constraint_inv_weights,
-        dt,
-        q_out,
-        qd_out,
-        next_deltas,
-        next_inv_weights,
+    tid = wp.tid()
+    delta = deltas[tid]
+    weight = _body_delta_weight(tid, constraint_inv_weights)
+    if next_deltas:
+        next_deltas[tid] = wp.spatial_vector()
+    if next_inv_weights:
+        next_inv_weights[tid] = 0.0
+    tf, qd = _apply_body_delta_row(
+        tid, q_in[tid], qd_in[tid], body_com, body_I, body_inv_m, body_inv_I, delta, weight, dt
     )
+    q_out[tid] = tf
+    qd_out[tid] = qd
 
 
 @wp.kernel
@@ -887,38 +868,21 @@ def apply_free_body_contact_deltas(
     # Free joints add no positional impulses. The second application still
     # normalizes orientation and writes the solver's other public state buffer.
     tid = wp.tid()
-    _apply_body_delta_row(
-        tid,
-        q_in,
-        qd_in,
-        body_com,
-        body_I,
-        body_inv_m,
-        body_inv_I,
-        deltas,
-        constraint_inv_weights,
-        dt,
-        q_out,
-        qd_out,
-        deltas,
-        constraint_inv_weights,
+    delta = deltas[tid]
+    weight = _body_delta_weight(tid, constraint_inv_weights)
+    deltas[tid] = wp.spatial_vector()
+    if constraint_inv_weights:
+        constraint_inv_weights[tid] = 0.0
+    tf, qd = _apply_body_delta_row(
+        tid, q_in[tid], qd_in[tid], body_com, body_I, body_inv_m, body_inv_I, delta, weight, dt
     )
-    _apply_body_delta_row(
-        tid,
-        q_out,
-        qd_out,
-        body_com,
-        body_I,
-        body_inv_m,
-        body_inv_I,
-        deltas,
-        constraint_inv_weights,
-        dt,
-        q_in,
-        qd_in,
-        deltas,
-        constraint_inv_weights,
+    q_out[tid] = tf
+    qd_out[tid] = qd
+    tf_next, qd_next = _apply_body_delta_row(
+        tid, tf, qd, body_com, body_I, body_inv_m, body_inv_I, wp.spatial_vector(), 1.0, dt
     )
+    q_in[tid] = tf_next
+    qd_in[tid] = qd_next
 
 
 @wp.kernel

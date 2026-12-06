@@ -979,6 +979,8 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
                             launch(
                                 apply_free_body_contact_deltas,
                                 dim=model.body_count,
+                                # Short free-body batches need enough independent blocks to distribute their rows.
+                                block_dim=64 if model.device.is_cuda and model.body_count <= 4096 else 256,
                                 inputs=[
                                     state_out.body_q,
                                     state_out.body_qd,
