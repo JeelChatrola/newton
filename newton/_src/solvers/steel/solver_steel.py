@@ -6937,6 +6937,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 torsion_links=self._mfgs_torsion_links,
                 nesterov_momentum=self._nesterov_momentum,
                 cache_single_body_normals=self._mfgs_cache_single_body_normals,
+                cache_free_patch_pairs=self._friction_anchors_enabled,
             )
             self._mf_gs_row_phases = row_phases
             # Per-world sweep history of nesterov_momentum; a (1, 1) stand-in when it is off.
@@ -15962,6 +15963,7 @@ def _get_pgs_solve_mf_gs_kernel(
     torsion_links: bool = False,
     nesterov_momentum: bool = False,
     cache_single_body_normals: bool = False,
+    cache_free_patch_pairs: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -16017,6 +16019,7 @@ def _get_pgs_solve_mf_gs_kernel(
         pair_cache: Set up each dense friction pair's 2x2 operator once per launch, and with streamed metadata keep a
             compact shared copy of the row types and parents.
         cache_single_body_normals: Cache six-coordinate response rows for consecutive single-endpoint contact normals.
+        cache_free_patch_pairs: Reuse dense pair storage for free-body patch operators in worlds without dense rows.
         stream_mf_lambda: Keep the free-body impulses in global memory instead of shared memory; the results
             are the same.
         torsion_links: Find the contact torsion rows and their members through shared row lists built once
@@ -16065,6 +16068,7 @@ def _get_pgs_solve_mf_gs_kernel(
     M_MF = free_body_constraint_max
     D = max_world_dofs
     ELEMS_PER_LANE = (D + 31) // 32
+    cache_free_patch_pairs = cache_free_patch_pairs and pair_cache and D == 6 and M_D <= 32 and M_MF <= 256
     type_bits = _dense_meta_type_bits(joint_friction)
     type_mask = (1 << type_bits) - 1
 
@@ -16369,12 +16373,45 @@ def _get_pgs_solve_mf_gs_kernel(
                     }}
                 }}"""
     if friction_mode == "fixed_normal":
-        mf_friction_update = """                int sib = mf_par + 2;
-                int sib_mf6 = mf6_base + sib * 6;
-                float2 pair = make_float2(0.0f, 0.0f);
-                // Zero load gives a zero disk; avoid the unused tangent reductions.
-                if (radius > 0.0f) {
-                    float sibling_residual = 0.0f;
+        if cache_free_patch_pairs:
+            # A free-body-only world can use the otherwise idle dense pair slots. A tag collision
+            # recomputes the operator from the current pair. Its residual and disk remain live.
+            pair_cache_build += f"""
+    if (m_dense == 0) {{
+        for (int slot = lane; slot < {pair_cache_capacity}; slot += 32) s_pair_slot[slot] = -1;
+        __syncwarp();
+    }}
+"""
+            mf_pair_solve = f"""                    float sibling_residual = 0.0f;
+                    if (lane < 6 && dof_a >= 0)
+                        sibling_residual = mf_J_a.data[sib_mf6 + lane] * s_v[dof_a + lane];
+                    if (lane >= 6 && lane < 12 && dof_b >= 0)
+                        sibling_residual = mf_J_b.data[sib_mf6 + lane - 6] * s_v[dof_b + lane - 6];
+                    sibling_residual = warp_sum(sibling_residual) + __int_as_float(mf_meta.data[off_meta + sib * 4 + 2]);
+                    const int slot = i % {pair_cache_capacity};
+                    float scale, largest, smallest, vx, vy;
+                    if (m_dense == 0 && s_pair_slot[slot] == i) {{
+                        scale = s_pair_op[0][slot]; largest = s_pair_op[1][slot]; smallest = s_pair_op[2][slot];
+                        vx = s_pair_op[3][slot]; vy = s_pair_op[4][slot];
+                    }} else {{
+                        float cross = 0.0f;
+                        if (lane < 6 && dof_a >= 0) cross = cur_Ja * mf_MiJt_a.data[sib_mf6 + lane];
+                        if (lane >= 6 && lane < 12 && dof_b >= 0) cross = cur_Jb * mf_MiJt_b.data[sib_mf6 + lane - 6];
+                        cross = warp_sum(cross);
+                        const float inv_sib = __int_as_float(mf_meta.data[off_meta + sib * 4 + 1]);
+                        friction_pair_setup(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
+                            inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, scale, largest, smallest, vx, vy);
+                        if (m_dense == 0 && lane == 0) {{
+                            s_pair_slot[slot] = i;
+                            s_pair_op[0][slot] = scale; s_pair_op[1][slot] = largest; s_pair_op[2][slot] = smallest;
+                            s_pair_op[3][slot] = vx; s_pair_op[4][slot] = vy;
+                        }}
+                    }}
+                    pair = friction_pair_solve(scale, largest, smallest, vx, vy,
+                        residual, sibling_residual, old_impulse, s_lam_mf[sib], radius, omega);
+"""
+        else:
+            mf_pair_solve = """                    float sibling_residual = 0.0f;
                     float cross = 0.0f;
                     if (lane < 6 && dof_a >= 0) {
                         sibling_residual = mf_J_a.data[sib_mf6 + lane] * s_v[dof_a + lane];
@@ -16390,7 +16427,16 @@ def _get_pgs_solve_mf_gs_kernel(
                     pair = friction_pair_candidate(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
                         inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, residual, sibling_residual, old_impulse,
                         s_lam_mf[sib], radius, omega);
-                }
+"""
+        mf_friction_update = (
+            """                int sib = mf_par + 2;
+                int sib_mf6 = mf6_base + sib * 6;
+                float2 pair = make_float2(0.0f, 0.0f);
+                // Zero load gives a zero disk; avoid the unused tangent reductions.
+                if (radius > 0.0f) {
+"""
+            + mf_pair_solve
+            + """                }
                 float mag = sqrtf(pair.x * pair.x + pair.y * pair.y);
                 float scale = mag > radius ? radius / mag : 1.0f;
                 new_impulse = pair.x * scale;
@@ -16403,6 +16449,7 @@ def _get_pgs_solve_mf_gs_kernel(
                     if (lane >= 6 && lane < 12 && dof_b >= 0)
                         s_v[dof_b + lane - 6] += mf_MiJt_b.data[sib_mf6 + lane - 6] * sib_delta;
                 }"""
+        )
         # Preserve the linked ring's starting row and left-to-right float32 sum. When
         # normal metadata is cached, only look up the next link at a contiguous span boundary.
         if cache_single_body_normals:
@@ -16564,15 +16611,66 @@ def _get_pgs_solve_mf_gs_kernel(
     }}
     __syncwarp();
 """
-        normal_sweep = f"""
-            // Sweep consecutive contact normals in row order, keeping their six
-            // response coordinates in registers until a different row intervenes.
-            if (mf_main_end > 12 && (pre_meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_CONTACT)}) {{
-                const int bits = pre_meta.x;
-                const bool a = (bits >> 16) == 0;
-                const bool b = ((bits << 16) >> 16) == 0;
-                if (a != b) {{
-                    // The two endpoint Jacobians occupy lanes 0..5 and 6..11.
+        if cache_free_patch_pairs:
+            normal_run = f"""                    // Evaluate consecutive candidates against the same current velocity. Commit only
+                    // through the first change; all preceding projections preserve that velocity.
+                    float v0 = s_v[0], v1 = s_v[1], v2 = s_v[2], v3 = s_v[3], v4 = s_v[4], v5 = s_v[5];
+                    int r = i;
+                    while (r < mf_main_end) {{
+                        const int q = r + lane;
+                        bool eligible = q < mf_main_end;
+                        int4 desc;
+                        if (eligible) {{
+                            desc = normal_meta[q];
+                            eligible = desc.x == bits && (desc.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_CONTACT)};
+                        }}
+                        const unsigned invalid = __ballot_sync(MASK, !eligible);
+                        const int n = invalid ? __ffs(invalid) - 1 : 32;
+                        if (n == 0) break;
+                        float next = 0.0f, change = 0.0f;
+                        bool projected = false;
+                        if (lane < n) {{
+                            const float inv = __int_as_float(desc.y);
+                            if (!(inv <= 0.0f)) {{
+                                projected = true;
+                                const float* j = j_normal[q];
+                                // Match the original shuffle tree, including the padded zero lanes.
+                                const float p0 = __fmul_rn(j[0], v0), p1 = __fmul_rn(j[1], v1);
+                                const float p2 = __fmul_rn(j[2], v2), p3 = __fmul_rn(j[3], v3);
+                                const float p4 = __fmul_rn(j[4], v4), p5 = __fmul_rn(j[5], v5);
+                                const float e = __fadd_rn(p2, 0.0f), o = __fadd_rn(p3, 0.0f);
+                                const float jv = a ? ((p0+p4)+e) + ((p1+p5)+o)
+                                                   : (e+(p4+p0)) + (o+(p5+p1));
+                                const float residual = jv + __int_as_float(desc.z);
+                                const float old = s_lam_mf[q];
+                                const float w = regularize ? mf_row_w.data[off_mf + q] : 1.0f;
+                                const float delta = -residual * inv * w - (1.0f - w) * old;
+                                next = old + omega * delta;
+                                if (next < 0.0f) next = 0.0f;
+                                change = next - old;
+                            }}
+                        }}
+                        const unsigned changed = __ballot_sync(MASK, change != 0.0f);
+                        const int last = changed ? __ffs(changed) - 1 : n - 1;
+                        if (projected && lane <= last) s_lam_mf[q] = next;
+                        if (changed) {{
+                            const float d = __shfl_sync(MASK, change, last);
+                            const float* y = y_normal[r+last];
+                            v0 += y[0]*d; v1 += y[1]*d; v2 += y[2]*d;
+                            v3 += y[3]*d; v4 += y[4]*d; v5 += y[5]*d;
+                            iteration_changed = 1;
+                        }}
+                        r += last + 1;
+                        __syncwarp();
+                    }}
+                    if (lane == 0) {{
+                        s_v[0] = v0; s_v[1] = v1; s_v[2] = v2;
+                        s_v[3] = v3; s_v[4] = v4; s_v[5] = v5;
+                    }}
+                    __syncwarp();
+"""
+        else:
+            normal_run = f"""                    // The two endpoint Jacobians occupy lanes 0..5 and 6..11.
                     // Folding one active endpoint into eight lanes preserves the
                     // original butterfly addition order for both placements.
                     const int k = a ? lane % 8 : (lane + 2) % 8;
@@ -16607,7 +16705,16 @@ def _get_pgs_solve_mf_gs_kernel(
                         && (normal_meta[r].w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_CONTACT)});
                     if (lane < 8 && k < 6) s_v[k] = velocity;
                     __syncwarp();
-                    next_i = r;
+"""
+        normal_sweep = f"""
+            // Sweep consecutive contact normals in row order, keeping their six
+            // response coordinates in registers until a different row intervenes.
+            if (mf_main_end > 12 && (pre_meta.w & {MF_META_ROW_TYPE_MASK}) == {int(PGS_CONSTRAINT_TYPE_CONTACT)}) {{
+                const int bits = pre_meta.x;
+                const bool a = (bits >> 16) == 0;
+                const bool b = ((bits << 16) >> 16) == 0;
+                if (a != b) {{
+{normal_run}                    next_i = r;
                     if (r < mf_main_end) {{
                         pre_meta = normal_meta[r];
                         const int nr = mf6_base + r * 6;
@@ -17133,6 +17240,8 @@ def _get_pgs_solve_mf_gs_kernel(
     ) + ("_stream" if stream_mf_lambda else "")
     if cache_single_body_normals:
         name += "_single_body_normals"
+    if cache_free_patch_pairs:
+        name += "_patch_pairs"
     pgs_solve_mf_gs.__name__ = name
     pgs_solve_mf_gs.__qualname__ = name
     return wp.kernel(enable_backward=False, module="unique", module_options=WARP_DETERMINISM_OFF)(pgs_solve_mf_gs)

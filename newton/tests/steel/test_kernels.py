@@ -2070,13 +2070,13 @@ def _build_chains_on_boxes(device):
     return scene.finalize(device=device)
 
 
-def _row_phase_rollout(model, *, reference=None, capture=False, **options):
+def _row_phase_rollout(model, *, reference=None, capture=False, free_body_constraint_max=_ROWS, **options):
     options = {"enable_joint_limits": True, "drive_mode": "rows", "articulation_constraint_max": _ROWS, **options}
     solver = SolverSteel(
         model,
         solve_mode="serial",
         iterations=12,
-        free_body_constraint_max=_ROWS,
+        free_body_constraint_max=free_body_constraint_max,
         deterministic=wp.DeterministicMode.RUN_TO_RUN,
         **options,
     )
@@ -2217,6 +2217,39 @@ def test_pair_cache_selection(test, device):
 
 class TestSteelMatrixFreePairCache(unittest.TestCase):
     pass
+
+
+def test_free_patch_sweep_matches_serial_rows(test, device):
+    """Exercise more than one warp of normals on one sliding body and compare the complete trace and impulses."""
+    builder = newton.ModelBuilder()
+    builder.add_ground_plane()
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.0999), wp.quat_identity()))
+    for x in range(4):
+        for y in range(4):
+            center = (0.05 * (x - 1.5), 0.05 * (y - 1.5), 0.0)
+            builder.add_shape_box(body, hx=0.025, hy=0.025, hz=0.1, xform=wp.transform(center, wp.quat_identity()))
+    model = builder.finalize(device=device)
+    model.joint_qd.assign(np.array([0.31, -0.07, 0.0, 0.0, 0.0, 0.13], dtype=np.float32))
+    options = {"articulation_constraint_max": 32, "free_body_constraint_max": 256}
+    solver, _, trace = _row_phase_rollout(model, **options)
+    test.assertIn("_patch_pairs", solver._pgs_solve_mf_gs_kernel.key)
+    test.assertTrue(solver._mfgs_cache_single_body_normals)
+    test.assertGreater(int(solver._mf_constraint_count.numpy()[0]), 32)
+    serial, _, expected = _row_phase_rollout(
+        model, reference={"cache_free_patch_pairs": False, "cache_single_body_normals": False}, **options
+    )
+    np.testing.assert_array_equal(trace.view(np.uint32), expected.view(np.uint32))
+    np.testing.assert_array_equal(
+        solver._mf_impulses.numpy().view(np.uint32), serial._mf_impulses.numpy().view(np.uint32)
+    )
+
+
+add_function_test(
+    TestSteelMatrixFreePairCache,
+    "test_free_patch_sweep_matches_serial_rows",
+    test_free_patch_sweep_matches_serial_rows,
+    devices=get_cuda_test_devices(),
+)
 
 
 for _name, _options in (
