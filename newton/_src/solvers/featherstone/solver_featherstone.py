@@ -41,6 +41,7 @@ from .kernels import (
     create_inertia_matrix_kernel,
     eval_dense_cholesky_batched,
     eval_dense_gemm_batched,
+    eval_dense_gemm_cpu,
     eval_dense_gemm_parallel,
     eval_dense_solve_batched,
     eval_fk_with_velocity_conversion,
@@ -408,7 +409,9 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
             dof_start = joint_qd_start[articulation_start]
             dof_count = joint_qd_start[articulation_end] - dof_start
             # Larger scalar products would otherwise run on one lane per articulation.
-            self._parallel_gemm = model.device.is_cuda and np.max(6 * joint_count * dof_count, initial=0) >= 64
+            large_product = np.max(6 * joint_count * dof_count, initial=0) >= 64
+            self._parallel_gemm = model.device.is_cuda and large_product
+            self._cpu_packet_gemm = model.device.is_cpu and large_product
 
             # Store equally sized articulations contiguously so the tile kernels can view each size group as a
             # batched 3D array.
@@ -999,6 +1002,17 @@ class SolverFeatherstone(SolverBase, CouplingInterface):
                                     eval_dense_gemm_parallel,
                                     (model.articulation_count, kernels._DENSE_GEMM_LANES),
                                 )
+                            # The CPU forward kernel reads packed buffers directly; Warp handles instrumented launches.
+                            elif (
+                                self._cpu_packet_gemm
+                                and not requires_grad
+                                and device.runtime.tape is None
+                                and not wp.config.verify_fp
+                                and (eval_dense_gemm_batched.module.options["mode"] or wp.config.mode) == "release"
+                                and not eval_dense_gemm_batched.module.options["fast_math"]
+                                and wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.RELAXED
+                            ):
+                                gemm = eval_dense_gemm_cpu
                             # form P = M*J
                             launch(
                                 gemm,

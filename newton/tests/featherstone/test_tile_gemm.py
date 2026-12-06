@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.featherstone import kernels
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -84,7 +85,32 @@ def test_tile_gemm_mixed_articulation_sizes(test, device):
 
 
 class TestFeatherstoneTileGemm(unittest.TestCase):
-    pass
+    def test_cpu_inertia_products(self):
+        """Keep per-articulation offsets, partial packets and strided workspaces intact."""
+        rng = np.random.default_rng(316)
+        widths = [3, 8, 11]
+        heights = [2, 4, 5]
+        inner = [7, 2, 6]
+
+        def storage(sizes, strided):
+            offsets = np.cumsum([3, *(size + 2 for size in sizes[:-1])], dtype=np.int32)
+            size = int(offsets[-1] + sizes[-1] + 2)
+            data = wp.array(rng.normal(size=size * (2 if strided else 1)), dtype=float)
+            return data, data[::2] if strided else data, wp.array(offsets, dtype=int)
+
+        with wp.ScopedDevice("cpu"):
+            dims = [wp.array(x, dtype=int) for x in (heights, widths, inner)]
+            for strided in (False, True):
+                _, a, offsets_a = storage([m * k for m, k in zip(heights, inner, strict=True)], strided)
+                _, b, offsets_b = storage([n * k for n, k in zip(widths, inner, strict=True)], strided)
+                for transpose_a in (False, True):
+                    base, reference, offsets_c = storage([m * n for m, n in zip(heights, widths, strict=True)], strided)
+                    candidate = wp.clone(base)
+                    actual = candidate[::2] if strided else candidate
+                    inputs = [*dims, transpose_a, False, offsets_a, offsets_b, offsets_c, a, b]
+                    wp.launch(kernels.eval_dense_gemm_batched, len(widths), inputs=inputs, outputs=[reference])
+                    wp.launch(kernels.eval_dense_gemm_cpu, len(widths), inputs=inputs, outputs=[actual])
+                    np.testing.assert_array_equal(base.numpy().view(np.uint32), candidate.numpy().view(np.uint32))
 
 
 def test_parallel_inertia_products(test, device):

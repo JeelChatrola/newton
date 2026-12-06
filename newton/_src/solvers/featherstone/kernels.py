@@ -1883,6 +1883,80 @@ def eval_dense_gemm_batched(
     )
 
 
+@wp.func_native(
+    """
+    if (transpose_b || p == 0 || a_values.strides[0] != sizeof(float) ||
+        b_values.strides[0] != sizeof(float) || c_values.strides[0] != sizeof(float))
+        return false;
+    if (m == 0 || n == 0)
+        return true;
+
+    const float* a = a_values.data + a_start;
+    const float* b = b_values.data + b_start;
+    float* c = c_values.data + c_start;
+    for (int i = 0; i < m; ++i) {
+        const float* row = a + (transpose_a ? i : i * p);
+        const int stride = transpose_a ? m : 1;
+        int j = 0;
+        // A packet of independent columns shares each coefficient. Every
+        // accumulator visits k in the same order as the scalar GEMM.
+        for (; j + 8 <= n; j += 8) {
+            float sum[8] = {};
+            for (int k = 0; k < p; ++k) {
+                const float value = row[k * stride];
+                for (int lane = 0; lane < 8; ++lane)
+                    sum[lane] = wp::add(sum[lane], wp::mul(value, b[k * n + j + lane]));
+            }
+            for (int lane = 0; lane < 8; ++lane)
+                c[i * n + j + lane] = sum[lane];
+        }
+        for (; j < n; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < p; ++k)
+                sum = wp::add(sum, wp::mul(row[k * stride], b[k * n + j]));
+            c[i * n + j] = sum;
+        }
+    }
+    return true;
+    """
+)
+def _cpu_gemm_packets(
+    m: int,
+    n: int,
+    p: int,
+    transpose_a: bool,
+    transpose_b: bool,
+    a_start: int,
+    b_start: int,
+    c_start: int,
+    a_values: wp.array[float],
+    b_values: wp.array[float],
+    c_values: wp.array[float],
+) -> bool: ...
+
+
+@wp.kernel(enable_backward=False)
+def eval_dense_gemm_cpu(
+    ms: wp.array[int],
+    ns: wp.array[int],
+    ps: wp.array[int],
+    transpose_A: bool,
+    transpose_B: bool,
+    starts_A: wp.array[int],
+    starts_B: wp.array[int],
+    starts_C: wp.array[int],
+    A: wp.array[float],
+    B: wp.array[float],
+    C: wp.array[float],
+):
+    """Compute the CPU forward product, including strided operands and partial packets."""
+    batch = wp.tid()
+    m, n, p = ms[batch], ns[batch], ps[batch]
+    a, b, c = starts_A[batch], starts_B[batch], starts_C[batch]
+    if not _cpu_gemm_packets(m, n, p, transpose_A, transpose_B, a, b, c, A, B, C):
+        dense_gemm(m, n, p, transpose_A, transpose_B, a, b, c, A, B, C)
+
+
 @wp.kernel
 def eval_dense_gemm_parallel(
     m: wp.array[int],

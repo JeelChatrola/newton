@@ -1,0 +1,1 @@
+- Improved CPU Featherstone stepping by processing independent columns together when forming articulated inertia matrices.
