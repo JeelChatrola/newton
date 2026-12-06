@@ -10,6 +10,7 @@ from collections.abc import Sequence
 import numpy as np
 import warp as wp
 
+from ......core.launch import LaunchCache
 from ...core.data import DataKamino
 from ...core.model import ModelKamino
 from ...core.types import vec6f
@@ -141,6 +142,7 @@ class SparseSCCPath:
         set_bilateral_active_dim,
     ):
         """Initialize the sparse-path workspace references."""
+        self._launch = LaunchCache()
         self.device = device
         self.size = size
         self.joint_rows_host = joint_rows_host
@@ -957,7 +959,7 @@ def _compute_sparse_solution_vectors(path: SparseSCCPath, problem: DualProblem) 
         y=state.v_aug,
         world_mask=path.all_worlds_mask,
     )
-    wp.launch(
+    path._launch(
         kernel=_compute_scc_sparse_solution_vectors,
         dim=(path.size.num_worlds, path.size.max_of_max_total_cts),
         inputs=[
@@ -986,7 +988,7 @@ def _sparse_bilateral_matvec(path: SparseSCCPath, problem: DualProblem) -> None:
     # without materializing the Delassus matrix.
     delassus.apply_jacobian_transpose(path.data.solution.lambdas, body_space, path.all_worlds_mask)
     state.v_aug.zero_()
-    wp.launch(
+    path._launch(
         kernel=_sparse_bilateral_gemv,
         dim=(bsm.num_matrices, bsm.max_of_num_nzb),
         inputs=[
@@ -1053,7 +1055,7 @@ def _assemble_sparse_bilateral_block(
     problem.delassus.diagonal(state.scratch)
 
     jacobian = problem.delassus.constraint_jacobian
-    wp.launch(
+    path._launch(
         kernel=_set_sparse_bilateral_diagonal,
         dim=(path.size.num_worlds, path.size.max_of_num_bilateral_joint_cts),
         inputs=[
@@ -1074,7 +1076,7 @@ def _assemble_sparse_bilateral_block(
     if pair_wid.size > 0:
         # Each entry has one writer, and entries outside the structural pairs
         # are never written, so the dense matrix needs no clearing.
-        wp.launch(
+        path._launch(
             kernel=_build_sparse_bilateral_block,
             dim=path.bilateral_entry_starts.size - 1,
             inputs=[
@@ -1334,7 +1336,7 @@ def _solve_sparse_bilateral_block(
     elif state._sparse_coupling_allocated:
         # Wider row groups improve coupling loads in GPU-saturating batches.
         workers = (16 if path.size.num_worlds >= 2048 else 8) if path.device.is_cuda else 1
-        wp.launch(
+        path._launch(
             kernel=_build_sparse_bilateral_rhs,
             dim=(path.size.num_worlds, path.size.max_of_num_bilateral_joint_cts, workers),
             inputs=[
@@ -1413,7 +1415,7 @@ def _solve_sparse_bilateral_block(
             joint_blocks.solve(state.bilateral_rhs, state.bilateral_solution, operator.info.dim)
     finally:
         operator.info.dim = full_dim
-    wp.launch(
+    path._launch(
         kernel=_scatter_bilateral_solution,
         dim=(path.size.num_worlds, path.size.max_of_num_bilateral_joint_cts),
         inputs=[
@@ -1479,7 +1481,7 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
         # unilateral rows in any world the projected sweeps return immediately
         # and every post-sweep bilateral solve has zero active dimension.
         state.inequality_body_color_masks.zero_()
-        wp.launch(
+        path._launch(
             _initialize_empty_sparse_schedule,
             dim=path.size.num_worlds,
             inputs=[
@@ -1495,7 +1497,7 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
         _solve_sparse_bilateral_block(path, problem)
         _compute_sparse_solution_vectors(path, problem)
         return
-    wp.launch(
+    path._launch(
         kernel=_initialize_scc_status,
         dim=path.size.num_worlds,
         inputs=[path.data.config, path.data.status],
@@ -1508,7 +1510,7 @@ def _solve_sparse_with_bilateral_alternation(path: SparseSCCPath, problem: DualP
     max_unilateral_rows = (
         path.size.max_of_num_bounded_joint_cts + path.size.max_of_max_limits + 3 * path.size.max_of_max_contacts
     )
-    wp.launch(
+    path._launch(
         kernel=_cache_sparse_projected_diagonal,
         dim=(path.size.num_worlds, max_unilateral_rows),
         inputs=[
@@ -1609,7 +1611,7 @@ def _solve_sparse_with_bilateral_schur_complement(
         _compute_sparse_solution_vectors(path, problem)
         return
 
-    wp.launch(
+    path._launch(
         kernel=_initialize_scc_status,
         dim=path.size.num_worlds,
         inputs=[
@@ -1794,7 +1796,7 @@ def _solve_sparse_with_bilateral_schur_complement(
                 device=path.device,
                 block_dim=128,
             )
-    wp.launch(
+    path._launch(
         kernel=_cache_sparse_projected_diagonal,
         dim=(path.size.num_worlds, max_unilateral_rows),
         inputs=[
@@ -1866,7 +1868,7 @@ def _solve_sparse_with_bilateral_schur_complement(
             device=path.device,
             block_dim=solver._solve_block_dim,
         )
-        wp.launch(
+        path._launch(
             _scatter_bilateral_solution,
             dim=(path.size.num_worlds, max_joint_rows),
             inputs=[

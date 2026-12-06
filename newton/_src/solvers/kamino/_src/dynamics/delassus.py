@@ -69,6 +69,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from .....core.launch import LaunchCache
 from ..core.data import DataKamino
 from ..core.joints import JOINT_MIN_RELATIVE_INERTIA
 from ..core.model import ModelKamino
@@ -1906,6 +1907,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
             solver_kwargs: Additional keyword arguments to pass to the solver constructor.
         """
         super().__init__()
+        self._launch = LaunchCache()
 
         # self.bsm represents the constraint Jacobian
         self._model: ModelKamino | None = None
@@ -2351,7 +2353,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
 
         # Apply inverse mass and row preconditioning while copying the Jacobian.
         row_scale = self._update_jacobian_row_scale()
-        wp.launch(
+        self._launch(
             kernel=_merge_inv_mass_matrix_kernel,
             dim=(self.bsm.num_matrices, self.bsm.max_of_num_nzb),
             inputs=[
@@ -2374,7 +2376,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         if row_scale is not None:
             if not self._use_raw_transpose:
                 # Apply preconditioner to column-major constraint Jacobian
-                wp.launch(
+                self._launch(
                     kernel=_make_merge_preconditioner_kernel(self._transpose_op_matrix.nzb_dtype),
                     dim=(self._transpose_op_matrix.num_matrices, self._transpose_op_matrix.max_of_num_nzb),
                     inputs=[
@@ -2556,7 +2558,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         """Accumulates the body-space diagonal ``J M^-1 J^T`` of the Delassus matrix into ``diag``."""
         # Launch kernel over all non-zero blocks (read from the raw constraint Jacobian, which is
         # always present even when the assembled ``bsm`` copy is skipped).
-        wp.launch(
+        self._launch(
             kernel=_compute_block_sparse_delassus_diagonal,
             dim=(self._model.size.num_worlds, self.constraint_jacobian.max_of_num_nzb),
             inputs=[
@@ -2937,7 +2939,7 @@ class BlockSparseMatrixFreeDelassusOperator(BlockSparseLinearOperators[wp.float3
         else:
             y.zero_()
             # Compute y <- (P @ J @ M^-1) @ v + diag(eta) @ x
-            wp.launch(
+            self._launch(
                 kernel=_make_block_sparse_gemv_regularization_kernel(1.0, coupled_rows=coupled_rows),
                 dim=(self.bsm.num_matrices, self.bsm.max_of_num_nzb),
                 inputs=[

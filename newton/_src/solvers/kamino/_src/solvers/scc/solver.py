@@ -8,6 +8,7 @@ from __future__ import annotations
 import numpy as np
 import warp as wp
 
+from ......core.launch import LaunchCache
 from ......sim import ModelFlags
 from ....config import SCCSolverConfig
 from ...core.data import DataKamino
@@ -127,6 +128,7 @@ class SCCSolver:
             warmstart: Source used to initialize constraint impulses.
             collect_info: Whether to retain terminal per-world diagnostics.
         """
+        self._launch = LaunchCache()
         self._config: list[SCCSolver.Config] = []
         self._warmstart: WarmStartMode = WarmStartMode.NONE
         self._collect_info: bool = False
@@ -762,7 +764,7 @@ class SCCSolver:
             problem: Unified Kamino dual problem to solve.
         """
         self._allocate_projection_workspace(problem)
-        wp.launch(
+        self._launch(
             kernel=_reset_scc_status,
             dim=self._size.num_worlds,
             inputs=[self._data.status],
@@ -812,7 +814,7 @@ class SCCSolver:
         if self._size.max_of_max_contacts > 0:
             # Map physical contact velocity to the dual-cone variable
             # v_aug = v_plus + [0, 0, mu * norm(v_t)].
-            wp.launch(
+            self._launch(
                 kernel=_compute_scc_desaxce_corrections,
                 dim=(self._size.num_worlds, self._size.max_of_max_contacts),
                 inputs=[
@@ -832,7 +834,7 @@ class SCCSolver:
         # provisional iterate-change convergence from the dense fallback;
         # direct and sparse paths reach this check after fixed iteration counts.
         residual_workers = 32 if self._device.is_cuda else 1
-        wp.launch(
+        self._launch(
             kernel=_compute_scc_status_residuals,
             dim=self._size.num_worlds * residual_workers,
             inputs=[
@@ -866,7 +868,7 @@ class SCCSolver:
         if self._collect_info:
             wp.copy(self._data.info.status, self._data.status)
 
-        wp.launch(
+        self._launch(
             kernel=_unprecondition_scc_solution,
             dim=(self._size.num_worlds, self._size.max_of_max_total_cts),
             inputs=[
@@ -1307,7 +1309,7 @@ class SCCSolver:
     ):
         self._data.solution.zero()
         if model.size.sum_of_num_joints > 0:
-            wp.launch(
+            self._launch(
                 kernel=warmstart_joint_constraints,
                 dim=model.size.sum_of_num_joints,
                 inputs=[
@@ -1368,7 +1370,7 @@ class SCCSolver:
                 device=self.device,
             )
         if contacts is not None and contacts.model_max_contacts_host > 0:
-            wp.launch(
+            self._launch(
                 kernel=warmstart_contact_constraints,
                 dim=contacts.model_max_contacts_host,
                 inputs=[
@@ -1388,7 +1390,7 @@ class SCCSolver:
                 ],
                 device=self.device,
             )
-            wp.launch(
+            self._launch(
                 kernel=_scale_scc_tangential_warmstart,
                 dim=contacts.model_max_contacts_host,
                 inputs=[
