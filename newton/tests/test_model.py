@@ -593,7 +593,10 @@ class TestModelMesh(unittest.TestCase):
             ],
             dtype=np.float32,
         )
-        mesh = newton.Mesh(vertices, [0, 1, 2], compute_inertia=False)
+        indices = np.array([0, 1, 2], dtype=np.int32)
+        mesh = newton.Mesh(vertices, indices, compute_inertia=False)
+        indices[:] = 0
+        np.testing.assert_array_equal(mesh.indices, [0, 1, 2])
 
         with self.assertRaisesRegex(ValueError, "negative index -1"):
             mesh.indices = [0, 1, -1]

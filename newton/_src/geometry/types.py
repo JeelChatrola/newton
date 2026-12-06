@@ -286,6 +286,8 @@ class Mesh:
         """Convert triangle connectivity to int32 without changing values."""
         try:
             source = np.asarray(indices)
+            if source.dtype == np.int32:
+                return source.flatten()
             if np.iscomplexobj(source):
                 raise ValueError
             normalized = np.asarray(indices, dtype=np.int64)

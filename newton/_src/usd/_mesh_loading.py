@@ -674,7 +674,10 @@ def get_mesh(
         handedness = orientation_attr.Get()
         if handedness and handedness.lower() == "lefthanded":
             flip_winding = True
-    corner_flat = _triangulate_face_varying_indices(counts, flip_winding)
+    face_counts = np.asarray(counts, dtype=np.int32)
+    keep_corner_order = not flip_winding and len(indices) == 3 * len(face_counts) and np.all(face_counts == 3)
+    # Triangle meshes with the target winding already have their attributes in render order.
+    corner_flat = slice(None) if keep_corner_order else _triangulate_face_varying_indices(face_counts, flip_winding)
     faces = indices[corner_flat].reshape(-1, 3)
 
     generate_flat_normals = False
@@ -703,13 +706,14 @@ def get_mesh(
             else:
                 if not preserve_facevarying_uvs:
                     points_original = points
+                    vertex_indices = faces.reshape(-1)
                     if return_source_point_indices:
-                        source_point_indices = source_point_indices[indices[corner_flat]]
-                    points = points_original[indices[corner_flat]]
+                        source_point_indices = source_point_indices[vertex_indices]
+                    points = points_original[vertex_indices]
                     if normals is not None:
                         if len(normals) == len(points_original):
-                            normals = normals[indices[corner_flat]]
-                        elif len(normals) == len(corner_flat):
+                            normals = normals[vertex_indices]
+                        elif len(normals) == len(vertex_indices):
                             normals = normals[corner_flat]
                         else:
                             warnings.warn(
@@ -720,9 +724,9 @@ def get_mesh(
                             )
                             normals = None
                     uvs = uvs[corner_flat]
-                    faces = np.arange(len(corner_flat), dtype=np.int32).reshape(-1, 3)
+                    faces = np.arange(len(vertex_indices), dtype=np.int32).reshape(-1, 3)
                 elif return_uv_indices:
-                    uv_indices = corner_flat
+                    uv_indices = np.arange(len(indices), dtype=np.int32) if keep_corner_order else corner_flat
 
     if generate_flat_normals:
         triangle_points = points[faces]
@@ -775,7 +779,7 @@ def get_mesh(
     visual_topology = points is not source_points
     mesh_out = Mesh(
         points,
-        faces.flatten(),
+        faces.reshape(-1),
         normals=normals,
         uvs=uvs,
         maxhullvert=maxhullvert,
@@ -1133,9 +1137,10 @@ def _cluster_group_batch(
     cluster_of_corner = np.empty(int(sizes.sum()), dtype=np.int64)
     cluster_of_corner[corner_offset] = 0
 
+    descending_sizes = -sizes
     for rank in range(1, max_clusters):
         # Sizes descend, so the groups that still have a corner at this rank form a prefix.
-        active = np.arange(int(np.searchsorted(-sizes, -rank, side="left")))
+        active = np.arange(int(np.searchsorted(descending_sizes, -rank, side="left")))
         if len(active) <= _CLUSTER_SEQUENTIAL_GROUPS:
             # Few high-valence groups remain; finish them corner by corner from their current clusters.
             tails = []
@@ -1173,31 +1178,23 @@ def _cluster_group_batch(
                 start = int(corner_offset[group]) + rank
                 cluster_of_corner[start : start + len(joined)] = joined
             break
-        corner = group_begin[active] + rank
-        dir_x, dir_y, dir_z = dirs[corner, 0], dirs[corner, 1], dirs[corner, 2]
-        counts = cluster_count[active]
+        active_count = len(active)
+        corner = group_begin[:active_count] + rank
+        directions = dirs[corner]
+        counts = cluster_count[:active_count]
         width = int(counts.max())
-
-        joined = np.full(len(active), -1, dtype=np.int64)
-        if width > 0:
-            sums = cluster_sums[active, :width]
-            sum_x, sum_y, sum_z = sums[..., 0], sums[..., 1], sums[..., 2]
-            scale = np.maximum(np.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z), 1e-30)
-            dot = sum_x * dir_x[:, None] + sum_y * dir_y[:, None] + sum_z * dir_z[:, None]
-            # A corner joins unless it is strictly outside the threshold, as in the scalar loop.
-            matches = ~(dot / scale < cos_thresh)
-            matches &= np.arange(width)[None, :] < counts[:, None]
-            if cluster_uvs is not None:
-                matches &= np.all(cluster_uvs[active, :width] == grouped_uvs[corner][:, None, :], axis=2)
-            has_match = matches.any(axis=1)
-            joined[has_match] = np.argmax(matches[has_match], axis=1)
-
-        joining = joined >= 0
-        join_groups, join_clusters = active[joining], joined[joining]
-        # The sum update is elementwise in the same order as the scalar loop.
-        cluster_sums[join_groups, join_clusters, 0] += dir_x[joining]
-        cluster_sums[join_groups, join_clusters, 1] += dir_y[joining]
-        cluster_sums[join_groups, join_clusters, 2] += dir_z[joining]
+        sums = cluster_sums[:active_count, :width]
+        sum_x, sum_y, sum_z = sums[..., 0], sums[..., 1], sums[..., 2]
+        scale = np.maximum(np.sqrt(sum_x * sum_x + sum_y * sum_y + sum_z * sum_z), 1e-30)
+        dot = sum_x * directions[:, 0:1] + sum_y * directions[:, 1:2] + sum_z * directions[:, 2:3]
+        matches = ~(dot / scale < cos_thresh)
+        matches &= np.arange(width)[None, :] < counts[:, None]
+        if cluster_uvs is not None:
+            matches &= np.all(cluster_uvs[:active_count, :width] == grouped_uvs[corner][:, None, :], axis=2)
+        joined = np.argmax(matches, axis=1)
+        joining = matches[active, joined]
+        join_groups = active[joining]
+        cluster_sums[join_groups, joined[joining]] += directions[joining]
 
         new_groups = active[~joining]
         new_clusters = cluster_count[new_groups]
@@ -1211,9 +1208,7 @@ def _cluster_group_batch(
                     [cluster_uvs, np.zeros((group_count, grow, uv_channels), cluster_uvs.dtype)], axis=1
                 )
         new_corners = corner[~joining]
-        cluster_sums[new_groups, new_clusters, 0] = dir_x[~joining]
-        cluster_sums[new_groups, new_clusters, 1] = dir_y[~joining]
-        cluster_sums[new_groups, new_clusters, 2] = dir_z[~joining]
+        cluster_sums[new_groups, new_clusters] = directions[~joining]
         cluster_creator[new_groups, new_clusters] = order[new_corners]
         if cluster_uvs is not None:
             cluster_uvs[new_groups, new_clusters] = grouped_uvs[new_corners]
@@ -1251,9 +1246,9 @@ def _split_identical_corner_attributes(
     first = np.full(len(points), len(indices), dtype=np.intp)
     np.minimum.at(first, indices, np.arange(len(indices)))
     representatives = first[indices]
-    if not np.array_equal(normals.view(np.uint64), normals[representatives].view(np.uint64)):
+    if not np.array_equal(normals.view(np.uint64), np.take(normals, representatives, axis=0).view(np.uint64)):
         return None
-    if uvs is not None and not np.array_equal(uvs, uvs[representatives]):
+    if uvs is not None and not np.array_equal(uvs, np.take(uvs, representatives, axis=0)):
         return None
 
     # Reduce in the same source-point order and with the same lengths as the general path.
@@ -1324,8 +1319,8 @@ def _split_corners_into_vertices(
     # Group the corners by vertex; the stable sort keeps corner order inside each group.
     order = np.argsort(indices, kind="stable")
     grouped_vertices = indices[order]
-    grouped_dirs = corner_dirs[order]
-    grouped_uvs = None if corner_uvs is None else corner_uvs[order]
+    grouped_dirs = np.take(corner_dirs, order, axis=0)
+    grouped_uvs = None if corner_uvs is None else np.take(corner_uvs, order, axis=0)
 
     starts = np.flatnonzero(np.concatenate(([True], grouped_vertices[1:] != grouped_vertices[:-1])))
     group_sizes = np.diff(np.append(starts, corner_count))
