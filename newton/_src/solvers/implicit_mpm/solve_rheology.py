@@ -199,44 +199,74 @@ class ArraySquaredNorm:
             record_cmd=True,
         )
 
-    # Result contains a single value, the sum of the array (will get updated by this function)
-    def compute_squared_norm(self, data: wp.array[Any]):
-        # cast vector types to float
-        if data.ndim != 2:
-            data = wp.array(
-                ptr=data.ptr,
-                shape=(2, data.shape[0]),
-                dtype=data.dtype,
-                strides=(0, data.strides[0]),
-                device=data.device,
-            )
+    @staticmethod
+    def _as_rows(data: wp.array[Any]):
+        if data.ndim == 2:
+            return data
+        # A single vector supplies both the sum and maximum input rows.
+        return wp.array(
+            ptr=data.ptr,
+            shape=(2, data.shape[0]),
+            dtype=data.dtype,
+            strides=(0, data.strides[0]),
+            device=data.device,
+        )
 
+    def _tile_reductions(self, data):
+        write_to_b = True
+        while True:
+            num_blocks = (data.shape[1] + self.tile_size - 1) // self.tile_size
+            target = self.partial_sums_b if write_to_b else self.partial_sums_a
+            output = target[:, :num_blocks]
+            yield data, output
+            if num_blocks == 1:
+                return
+            data = output
+            write_to_b = not write_to_b
+
+    def _bind_fixed_cpu_input(self, data):
+        # The nonlinear solver retains the same strain-residual buffer throughout
+        # one solve. Bind that buffer and its reduction views once for every level.
+        data = self._as_rows(data)
+        if self.batch_sum_launch is not None:
+            command = wp.launch(
+                _batched_sum_max_kernel,
+                dim=(self.batch_result.shape[1], self.tile_size),
+                inputs=[data, self.batch_offsets],
+                outputs=[self.batch_result],
+                block_dim=self.tile_size,
+                device=self.device,
+                record_cmd=True,
+            )
+            return (command,), self.batch_result
+        commands = []
+        for source, output in self._tile_reductions(data):
+            commands.append(
+                wp.launch(
+                    _tiled_sum_kernel,
+                    dim=(output.shape[1], self.block_dim),
+                    inputs=[source],
+                    outputs=[output],
+                    block_dim=self.block_dim,
+                    device=self.device,
+                    record_cmd=True,
+                )
+            )
+        return commands, output
+
+    def compute_squared_norm(self, data: wp.array[Any]):
+        data = self._as_rows(data)
         if self.batch_sum_launch is not None:
             self.batch_sum_launch.set_param_at_index(0, data)
             self.batch_sum_launch.launch()
             return self.batch_result
 
-        array_length = data.shape[1]
-
-        flip_flop = False
-        while True:
-            num_blocks = (array_length + self.tile_size - 1) // self.tile_size
-            partial_sums = (self.partial_sums_a if flip_flop else self.partial_sums_b)[:, :num_blocks]
-
-            self.sum_launch.set_param_at_index(0, data[:, :array_length])
-            self.sum_launch.set_param_at_index(1, partial_sums)
-            self.sum_launch.set_dim((num_blocks, self.block_dim))
+        for source, output in self._tile_reductions(data):
+            self.sum_launch.set_param_at_index(0, source)
+            self.sum_launch.set_param_at_index(1, output)
+            self.sum_launch.set_dim((output.shape[1], self.block_dim))
             self.sum_launch.launch()
-
-            array_length = num_blocks
-            data = partial_sums
-
-            flip_flop = not flip_flop
-
-            if num_blocks == 1:
-                break
-
-        return data[:, :1]
+        return output
 
     def release(self):
         """Return borrowed temporaries to their pool."""
@@ -966,6 +996,7 @@ class _RheologySolver:
             record_cmd=True,
         )
 
+        self._fixed_residual_reduction = None
         # Utility to compute the squared norm of the residual
         self._residual_squared_norm_computer = ArraySquaredNorm(
             max_length=self.size,
@@ -980,6 +1011,20 @@ class _RheologySolver:
 
     def eval_residual(self):
         self._evaluate_strain_residual_launch.launch()
+        if (
+            self.device.is_cpu
+            and not getattr(wp.config, "enable_cpu_blocks", False)
+            and self.device.runtime.tape is None
+            and not self.device.is_capturing
+        ):
+            if self._fixed_residual_reduction is None:
+                self._fixed_residual_reduction = self._residual_squared_norm_computer._bind_fixed_cpu_input(
+                    self.strain_residual
+                )
+            commands, result = self._fixed_residual_reduction
+            for command in commands:
+                command.launch()
+            return result
         return self._residual_squared_norm_computer.compute_squared_norm(self.strain_residual)
 
     def _prepare_strain_rows_soa(self, temporary_store, max_entries):
@@ -1191,6 +1236,7 @@ class _RheologySolver:
         )
 
     def release(self):
+        self._fixed_residual_reduction = None
         self.delta_stress.release()
         self.strain_residual.release()
         self._residual_squared_norm_computer.release()
