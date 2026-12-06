@@ -2246,13 +2246,16 @@ def test_free_patch_sweep_matches_serial_rows(test, device):
     # Point contacts with uniform tangent pairs never form a run of consecutive normals.
     point, _, point_trace = _row_phase_rollout(model, friction_anchor_beta=0.0, **options)
     test.assertFalse(point._mfgs_cache_single_body_normals)
-    cached, _, cached_trace = _row_phase_rollout(
-        model, reference={"cache_single_body_normals": True}, friction_anchor_beta=0.0, **options
+    test.assertIn("_point_pairs", point._pgs_solve_mf_gs_kernel.key)
+    point_serial, _, point_expected = _row_phase_rollout(
+        model, reference={"cache_free_point_pairs": False}, friction_anchor_beta=0.0, **options
     )
-    np.testing.assert_array_equal(point_trace.view(np.uint32), cached_trace.view(np.uint32))
-    np.testing.assert_array_equal(
-        point._mf_impulses.numpy().view(np.uint32), cached._mf_impulses.numpy().view(np.uint32)
-    )
+    point_count = int(point._mf_constraint_count.numpy()[0])
+    test.assertGreater(point_count, 32)
+    point_impulses = point._mf_impulses.numpy()
+    test.assertTrue(np.any(point_impulses[0, 1:point_count:3] != 0.0))
+    np.testing.assert_array_equal(point_trace.view(np.uint32), point_expected.view(np.uint32))
+    np.testing.assert_array_equal(point_impulses.view(np.uint32), point_serial._mf_impulses.numpy().view(np.uint32))
 
 
 add_function_test(

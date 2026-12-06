@@ -1218,6 +1218,7 @@ def _mfgs_block_shared_bytes(
     torsion_links: bool = False,
     stream_mf_lambda: bool = False,
     cache_single_body_normals: bool = False,
+    cache_free_point_pairs: bool = False,
 ) -> int:
     """Return the static shared memory [B] one matrix-free Gauss-Seidel kernel block allocates, at most.
 
@@ -1236,6 +1237,9 @@ def _mfgs_block_shared_bytes(
     if cache_single_body_normals:
         # Two six-float response vectors and a packed int4 descriptor per row.
         total += 64 * free_body_constraint_max + 4 * ((free_body_constraint_max + 31) // 32)
+    if cache_free_point_pairs:
+        slots = _mfgs_point_pair_cache_capacity(free_body_constraint_max)
+        total += _align_4(2 * slots) + 4 * 5 * slots
     return total
 
 
@@ -1252,6 +1256,11 @@ def _mfgs_metadata_bytes(max_constraints: int, has_drive_rows: bool, fuse_vel_li
 def _mfgs_pair_cache_capacity(max_constraints: int) -> int:
     """Return the most dense friction pairs a world holds; each pair owns a normal row and two tangent rows."""
     return max(max_constraints // 3, 1)
+
+
+def _mfgs_point_pair_cache_capacity(free_body_constraint_max: int) -> int:
+    """Return the number of row triplets covering the free-body row buffer."""
+    return (free_body_constraint_max + 2) // 3
 
 
 _HINV_JT_MAX_CHUNK_SIZE = 32
@@ -6914,6 +6923,28 @@ class SolverSteel(SolverBase, CouplingInterface):
                     block_bytes <= _STATIC_SHARED_MEMORY_BYTES
                     and self._world_count <= mfgs_residency["sm_count"] * (mfgs_shape[-1] // block_bytes)
                 )
+            cache_free_point_pairs = (
+                self._max_world_dofs == 6
+                and not self._friction_anchors_enabled
+                and self._friction_every_contact
+                and self._mfgs_pair_cache
+                and 3 <= mf_rows <= 256
+                and self._articulation_constraint_max <= 32
+                and not self._local_internal_fast_path
+                and not row_phases
+                and not self._mfgs_stream_mf_lambda
+            )
+            if cache_free_point_pairs:
+                block_bytes = _mfgs_block_shared_bytes(
+                    *mfgs_dims,
+                    **mfgs_metadata,
+                    pair_cache=True,
+                    torsion_links=self._mfgs_torsion_links,
+                    cache_free_point_pairs=True,
+                )
+                cache_free_point_pairs = block_bytes <= min(
+                    _STATIC_SHARED_MEMORY_BYTES, mfgs_shape[-1]
+                ) and self._world_count <= mfgs_residency["sm_count"] * (mfgs_shape[-1] // block_bytes)
             self._pgs_solve_mf_gs_kernel_for_phase = functools.partial(
                 _get_pgs_solve_mf_gs_kernel,
                 self._articulation_constraint_max,
@@ -6938,6 +6969,7 @@ class SolverSteel(SolverBase, CouplingInterface):
                 nesterov_momentum=self._nesterov_momentum,
                 cache_single_body_normals=self._mfgs_cache_single_body_normals,
                 cache_free_patch_pairs=self._friction_anchors_enabled,
+                cache_free_point_pairs=cache_free_point_pairs,
             )
             self._mf_gs_row_phases = row_phases
             # Per-world sweep history of nesterov_momentum; a (1, 1) stand-in when it is off.
@@ -15934,6 +15966,7 @@ def _get_pgs_solve_mf_gs_kernel(
     nesterov_momentum: bool = False,
     cache_single_body_normals: bool = False,
     cache_free_patch_pairs: bool = False,
+    cache_free_point_pairs: bool = False,
 ) -> "wp.Kernel":
     """Build the fused matrix-free projected Gauss-Seidel kernel for one solver shape.
 
@@ -15990,6 +16023,7 @@ def _get_pgs_solve_mf_gs_kernel(
             compact shared copy of the row types and parents.
         cache_single_body_normals: Cache six-coordinate response rows for consecutive single-endpoint contact normals.
         cache_free_patch_pairs: Reuse dense pair storage for free-body patch operators in worlds without dense rows.
+        cache_free_point_pairs: Keep a tagged point-friction operator slot per free-body row triplet.
         stream_mf_lambda: Keep the free-body impulses in global memory instead of shared memory; the results
             are the same.
         torsion_links: Find the contact torsion rows and their members through shared row lists built once
@@ -16039,6 +16073,14 @@ def _get_pgs_solve_mf_gs_kernel(
     D = max_world_dofs
     ELEMS_PER_LANE = (D + 31) // 32
     cache_free_patch_pairs = cache_free_patch_pairs and pair_cache and D == 6 and M_D <= 32 and M_MF <= 256
+    cache_free_point_pairs = (
+        cache_free_point_pairs
+        and pair_cache
+        and not skip_local_internal_worlds
+        and D == 6
+        and M_D <= 32
+        and 3 <= M_MF <= 256
+    )
     type_bits = _dense_meta_type_bits(joint_friction)
     type_mask = (1 << type_bits) - 1
 
@@ -16343,12 +16385,26 @@ def _get_pgs_solve_mf_gs_kernel(
                     }}
                 }}"""
     if friction_mode == "fixed_normal":
-        if cache_free_patch_pairs:
-            # A free-body-only world can use the otherwise idle dense pair slots. A tag collision
-            # recomputes the operator from the current pair. Its residual and disk remain live.
+        if cache_free_patch_pairs or cache_free_point_pairs:
+            # Patch pairs reuse otherwise idle dense slots. Point pairs use a slot per row
+            # triplet, as each normal is followed by two tangents. On any tag miss we
+            # recompute the operator. The residual and friction disk always use live data.
+            free_pair_slot = "s_pair_slot"
+            free_pair_op = "s_pair_op"
+            free_pair_declarations = ""
+            free_pair_capacity = pair_cache_capacity
+            free_pair_slot_index = f"i % {pair_cache_capacity}"
+            if cache_free_point_pairs:
+                free_pair_slot = "s_free_pair_slot"
+                free_pair_op = "s_free_pair_op"
+                free_pair_capacity = _mfgs_point_pair_cache_capacity(M_MF)
+                free_pair_slot_index = "i / 3"
+                free_pair_declarations = f"""    __shared__ short s_free_pair_slot[{free_pair_capacity}];
+    __shared__ float s_free_pair_op[5][{free_pair_capacity}];"""
             pair_cache_build += f"""
+{free_pair_declarations}
     if (m_dense == 0) {{
-        for (int slot = lane; slot < {pair_cache_capacity}; slot += 32) s_pair_slot[slot] = -1;
+        for (int slot = lane; slot < {free_pair_capacity}; slot += 32) {free_pair_slot}[slot] = -1;
         __syncwarp();
     }}
 """
@@ -16358,11 +16414,11 @@ def _get_pgs_solve_mf_gs_kernel(
                     if (lane >= 6 && lane < 12 && dof_b >= 0)
                         sibling_residual = mf_J_b.data[sib_mf6 + lane - 6] * s_v[dof_b + lane - 6];
                     sibling_residual = warp_sum(sibling_residual) + __int_as_float(mf_meta.data[off_meta + sib * 4 + 2]);
-                    const int slot = i % {pair_cache_capacity};
+                    const int slot = {free_pair_slot_index};
                     float scale, largest, smallest, vx, vy;
-                    if (m_dense == 0 && s_pair_slot[slot] == i) {{
-                        scale = s_pair_op[0][slot]; largest = s_pair_op[1][slot]; smallest = s_pair_op[2][slot];
-                        vx = s_pair_op[3][slot]; vy = s_pair_op[4][slot];
+                    if (m_dense == 0 && {free_pair_slot}[slot] == i) {{
+                        scale = {free_pair_op}[0][slot]; largest = {free_pair_op}[1][slot]; smallest = {free_pair_op}[2][slot];
+                        vx = {free_pair_op}[3][slot]; vy = {free_pair_op}[4][slot];
                     }} else {{
                         float cross = 0.0f;
                         if (lane < 6 && dof_a >= 0) cross = cur_Ja * mf_MiJt_a.data[sib_mf6 + lane];
@@ -16372,9 +16428,9 @@ def _get_pgs_solve_mf_gs_kernel(
                         friction_pair_setup(mf_diag > 0.0f ? 1.0f / mf_diag : 0.0f, cross,
                             inv_sib > 0.0f ? 1.0f / inv_sib : 0.0f, scale, largest, smallest, vx, vy);
                         if (m_dense == 0 && lane == 0) {{
-                            s_pair_slot[slot] = i;
-                            s_pair_op[0][slot] = scale; s_pair_op[1][slot] = largest; s_pair_op[2][slot] = smallest;
-                            s_pair_op[3][slot] = vx; s_pair_op[4][slot] = vy;
+                            {free_pair_slot}[slot] = i;
+                            {free_pair_op}[0][slot] = scale; {free_pair_op}[1][slot] = largest; {free_pair_op}[2][slot] = smallest;
+                            {free_pair_op}[3][slot] = vx; {free_pair_op}[4][slot] = vy;
                         }}
                     }}
                     pair = friction_pair_solve(scale, largest, smallest, vx, vy,
@@ -17214,6 +17270,8 @@ def _get_pgs_solve_mf_gs_kernel(
     ) + ("_stream" if stream_mf_lambda else "")
     if cache_single_body_normals:
         name += "_single_body_normals"
+    if cache_free_point_pairs:
+        name += "_point_pairs"
     if cache_free_patch_pairs:
         name += "_patch_pairs"
     pgs_solve_mf_gs.__name__ = name
