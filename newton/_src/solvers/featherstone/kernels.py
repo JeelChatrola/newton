@@ -20,6 +20,7 @@ from ...sim.articulation import (
 from ..semi_implicit.kernels_body import joint_force
 
 _DENSE_GEMM_LANES = 256
+_INERTIA_ROW_LANES = 128
 
 
 @wp.func
@@ -1759,6 +1760,41 @@ def eval_rigid_mass(
     M_offset = articulation_M_start[index]
 
     spatial_mass(body_I_s, joint_start, joint_count, M_offset, M)
+
+
+@wp.kernel(enable_backward=False)
+def assemble_inertia_rows(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    jacobian_start: wp.array[int],
+    mass_start: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_s: wp.array[wp.spatial_matrix],
+    jacobian: wp.array[float],
+    mass: wp.array[float],
+):
+    art, lane = wp.tid()
+    start = articulation_start[art]
+    end = articulation_end[art]
+    rows = 6 * (end - start)
+    first_dof = joint_qd_start[start]
+    dofs = joint_qd_start[end] - first_dof
+    for row in range(lane, rows, _INERTIA_ROW_LANES):
+        body = start + row // 6
+        component = row % 6
+        # Mass uses only the 6x6 body block. Leave off-diagonal storage intact.
+        inertia = body_I_s[body]
+        mass_row = mass_start[art] + row * rows + (row // 6) * 6
+        for col in range(6):
+            mass[mass_row + col] = inertia[component, col]
+        jacobian_row = jacobian_start[art] + row * dofs
+        ancestor = body
+        while ancestor != -1:
+            for dof in range(joint_qd_start[ancestor], joint_qd_start[ancestor + 1]):
+                jacobian[jacobian_row + (dof - first_dof)] = joint_S_s[dof][component]
+            ancestor = joint_ancestor[ancestor]
 
 
 @wp.func

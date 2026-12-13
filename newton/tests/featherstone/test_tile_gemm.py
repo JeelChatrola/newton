@@ -132,6 +132,41 @@ def test_parallel_inertia_products(test, device):
         np.testing.assert_array_equal(actual, expected)
 
 
+def test_tiled_inertia_assembly(test, device):
+    """Preserve packed matrix bits and live dynamics with parallel tiled assembly."""
+    model = _build_model(device)
+    reference = newton.solvers.SolverFeatherstone(model, use_tile_gemm=True)
+    reference._parallel_gemm = False  # Keep the same tiled product and solve after the legacy assembly.
+    solver = newton.solvers.SolverFeatherstone(model, use_tile_gemm=True)
+    control = model.control()
+    runs = [(s, model.state(requires_grad=False), model.state(requires_grad=False)) for s in (reference, solver)]
+    for step, force in enumerate((0.25, -0.5, 0.75)):
+        control.joint_f.fill_(force)
+        for current, a, b in runs:
+            if step == 1:
+                # Both assemblers leave structurally empty entries alone. Signed zero makes this observable.
+                current.J.fill_(-0.0)
+                current.M.fill_(-0.0)
+            current.step(a, b, control, None, 1.0e-3)
+        for name in ("J", "M"):
+            actual, expected = (getattr(s, name).numpy().view(np.uint32) for s in (solver, reference))
+            np.testing.assert_array_equal(actual, expected, err_msg=name)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            expected, actual = (getattr(b, name).numpy() for _, _, b in runs)
+            np.testing.assert_array_equal(actual, expected, err_msg=name)
+        runs = [(s, b, a) for s, a, b in runs]
+    # Parity alone also passes if the tiled forward path silently falls back to legacy assembly.
+    test.assertIn("assemble_inertia_rows", {kernel.key for kernel in solver._step_commands[0]._commands})
+
+
+add_function_test(
+    TestFeatherstoneTileGemm,
+    "test_tiled_inertia_assembly",
+    test_tiled_inertia_assembly,
+    devices=[device for device in get_test_devices() if device.is_cuda],
+)
+
+
 add_function_test(
     TestFeatherstoneTileGemm,
     "test_parallel_inertia_products",
