@@ -678,6 +678,34 @@ class TestImportUrdfBasic(unittest.TestCase):
         )
         assert_np_equal(builder.body_com[0], np.array([0.0, 0.0, 0.0]))
 
+    def test_partially_authored_link_mass_properties(self):
+        """Infer each missing inertial property from the collision geometry."""
+        mass = '<mass value="7"/>'
+        inertia = '<inertia ixx="1" iyy="2" izz="3"/>'
+
+        def build(properties, *, density=None, **kwargs):
+            builder = newton.ModelBuilder()
+            if density is not None:
+                builder.default_shape_cfg.density = density
+            builder.add_urdf(
+                f'<robot name="test"><link name="link"><inertial>{properties}</inertial>'
+                '<collision><geometry><box size="0.1 0.2 0.3"/></geometry></collision></link></robot>',
+                **kwargs,
+            )
+            return builder
+
+        for density in (-1.0, float("nan")):
+            with self.subTest(density=density), self.assertRaisesRegex(ValueError, "density must be finite"):
+                build(mass + inertia, density=density)
+        self.assertEqual(build(mass + inertia).body_mass[0], 7.0)
+        inferred = build(mass + inertia, ignore_inertial_definitions=True)
+        mass_only = build(mass)
+        tensor_only = build(inertia)
+        self.assertEqual(mass_only.body_mass[0], 7.0)
+        np.testing.assert_array_equal(mass_only.body_inertia[0], inferred.body_inertia[0])
+        self.assertEqual(tensor_only.body_mass[0], inferred.body_mass[0])
+        np.testing.assert_array_equal(np.asarray(tensor_only.body_inertia[0]).reshape(3, 3), np.diag([1, 2, 3]))
+
     def test_cylinder_shapes_preserved(self):
         """Test that cylinder geometries are properly imported as cylinders, not capsules."""
         # Create URDF content with cylinder geometry
