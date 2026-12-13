@@ -8,12 +8,14 @@ import warnings
 import weakref
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import numpy as np
 import warp as wp
 
 from ...core._warnings import _external_warning_stacklevel
+from ...core.launch import LaunchCache, _argument_keys
 from ...core.types import override
 from ...exceptions import NewtonDeprecationWarning
 from ...geometry import ParticleFlags
@@ -61,10 +63,12 @@ from .particle_vbd_kernels import (
     # Planar DAT (Divide and Truncate) kernels
     apply_planar_truncation_parallel_by_collision,
     apply_truncation_ts,
+    apply_unconstrained_color,
     build_particle_body_contact_adjacency_active,
     # Solver kernels (particle VBD)
     forward_step,
     gather_particle_body_contact_force_and_hessian,
+    initialize_unconstrained_positions,
     make_solve_elasticity_tile,
     reset_particle_state,
     scatter_particle_body_contact_force_and_hessian,
@@ -1188,6 +1192,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self.particle_q_prev = wp.zeros_like(
             model.particle_q, device=self.device
         )  # per-substep previous q (for velocity)
+        self._hinge_anchor_angles = None
         # Particle pose at the start of the coupled entry step, paired with
         # ``_coupling_body_q_prev_snapshot`` by the coupling harvest hooks.
         self._coupling_particle_q_prev_snapshot = wp.clone(model.particle_q, device=self.device)
@@ -1197,6 +1202,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         # solver and the collision pipeline both use it, so it is uploaded only once).
         if self.model.soft_mesh_adjacency_device is None:
             raise ValueError("model.soft_mesh_adjacency_device is missing; finalize the model with ModelBuilder.")
+        self._particle_color_launches = []
+        self._particle_sweep_graphs = {}
+        self._particle_sweep_step = 0
         self.particle_adjacency = self.model.soft_mesh_adjacency_device
 
         # Self-contact settings (particle_enable_self_contact is set pre-super)
@@ -2828,6 +2836,15 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             residual_history = observables.solver_residual_history
             residual_history.zero_()
 
+        # Only contact, spring and attachment kernels accumulate into these buffers.
+        recording = self.device.runtime.tape is not None
+        accumulates_particle_forces = (
+            self.particle_enable_self_contact
+            or contacts is not None
+            or self.model.spring_count > 0
+            or self.model.attachment_particle_body_count > 0
+        )
+        anchor_angles = self._prepare_hinge_anchor_angles(state_in)
         for iter_num in range(self.iterations):
             rigid_due = self.collision_pipeline is not None and self._rigid_collision_is_due(iter_num)
             soft_due = self.particle_enable_self_contact and self._self_contact_is_due(iter_num)
@@ -2847,7 +2864,13 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else:
                 residual_out = world_residual if iter_num == self.iterations - 1 else None
             self._solve_rigid_body_iteration(state_in, control, contacts, dt, residual_out)
-            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out)
+            if self.model.particle_count and (iter_num == 0 or accumulates_particle_forces or recording):
+                self.particle_forces.zero_()
+                self.particle_hessians.zero_()
+            self._solve_particle_iteration(state_in, state_out, contacts, dt, residual_out, anchor_angles)
+            # Mid-step collision detection reads the in-place particle iterate.
+            if self.model.particle_count and (iter_num == self.iterations - 1 or recording):
+                wp.copy(state_out.particle_q, state_in.particle_q)
             if self.model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=update_duals_particle_body_attachments,
@@ -3582,14 +3605,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         if model.particle_count == 0:
             return
 
-        # Without DAT, use the step-start particle positions as a fixed reference for
-        # all VBD iterations. particle_displacements accumulates the inertial displacement
-        # and VBD corrections, so the current iterate is reference + displacement.
-        # Active DAT schedules establish this reference at collision-detection checkpoints.
-        if not self.rigid_soft_enable_dat and not self.particle_enable_self_contact:
-            self.pos_prev_collision_detection.assign(state_in.particle_q)
-            self.particle_displacements.zero_()
-
+        self._particle_sweep_step += 1
         wp.launch(
             kernel=forward_step,
             inputs=[
@@ -3610,7 +3626,21 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             device=self.device,
         )
 
-        self._penetration_free_truncation(state_in, contacts)
+        if not self.rigid_soft_enable_dat and not self.particle_enable_self_contact:
+            # Forward integration writes every displacement, including fixed vertices.
+            wp.launch(
+                initialize_unconstrained_positions,
+                dim=model.particle_count,
+                inputs=[
+                    state_in.particle_q,
+                    self.particle_displacements,
+                    self.pos_prev_collision_detection,
+                    self.truncation_ts,
+                ],
+                device=self.device,
+            )
+        else:
+            self._penetration_free_truncation(state_in, contacts)
 
     def _refresh_rigid_contact_state(
         self, contacts: Contacts | None, refresh: bool, *, restore_history: bool = False
@@ -4164,6 +4194,134 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
         self._refresh_body_particle_contact_state(contacts, refresh)
 
+    def _prepare_hinge_anchor_angles(self, state: State) -> wp.array[float] | None:
+        """Share per-step damping geometry across CPU color sweeps on larger meshes."""
+        model = self.model
+        if (
+            not self.device.is_cpu
+            or model.edge_count < 256
+            or model.edge_indices is None
+            or model.edge_bending_properties is None
+            or model.edge_indices.shape != (model.edge_count, 4)
+            or model.edge_bending_properties.shape != (model.edge_count, 2)
+            or self.iterations < 2
+            or self.collision_pipeline is not None
+            or self.device.is_capturing
+            or self.device.runtime.tape is not None
+            or state.requires_grad
+            or wp.config.verify_fp
+        ):
+            return None
+        properties = model.edge_bending_properties.numpy()
+        if not np.any((properties[:, 0] > 0.0) & (properties[:, 1] > 0.0)):
+            return None
+        if self._hinge_anchor_angles is None or self._hinge_anchor_angles.size != model.edge_count:
+            self._hinge_anchor_angles = wp.empty(model.edge_count, dtype=float, device=self.device)
+        wp.launch(
+            particle_vbd_kernels.compute_hinge_anchor_angles,
+            dim=model.edge_count,
+            inputs=[self.particle_q_prev, model.edge_indices, model.edge_bending_properties],
+            outputs=[self._hinge_anchor_angles],
+            device=self.device,
+        )
+        return self._hinge_anchor_angles
+
+    def _launch_particle_elasticity(self, launch, group, dt, elastic_inputs, world_residual):
+        if self.use_particle_tile_solve:
+            per_block = self._tiled_elasticity_particles_per_block
+            blocks = (group.size + per_block - 1) // per_block
+            block_dim = per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+            kernel = self._tiled_elasticity_kernel
+            dim = blocks * block_dim
+        else:
+            kernel, dim, block_dim = solve_elasticity, group.size, 256
+        return launch(
+            kernel,
+            dim=dim,
+            block_dim=block_dim,
+            inputs=[dt, group, *elastic_inputs],
+            outputs=[self.particle_displacements, world_residual],
+            device=self.device,
+        )
+
+    def _publish_particle_color(self, launch, group, pos):
+        return launch(
+            apply_unconstrained_color,
+            dim=group.size,
+            inputs=[group, self.pos_prev_collision_detection, self.particle_displacements, pos],
+            device=self.device,
+        )
+
+    def _replay_particle_elasticity(self, dt, elastic_inputs, pos, world_residual):
+        """Replay only the ordered solve/publish launches of an unconstrained color sweep."""
+        device = self.device
+        if (
+            device.runtime.tape is not None
+            or device.is_capturing
+            or (device.is_cuda and device.stream.cuda_stream in (None, 0, 1))
+            or (device.is_cpu and wp.config.enable_cpu_blocks)
+            or wp.config.verify_cuda
+            or wp.config.print_launches
+            or wp.config.launch_array_access_mode != wp.config.LaunchArrayAccessMode.RELAXED
+        ):
+            return False
+        groups = tuple(self.model.particle_color_groups)
+        if not groups or any(type(group) is not wp.array or not group.size for group in groups):
+            return False
+        bindings = (dt, *elastic_inputs, self.pos_prev_collision_detection, self.particle_displacements, world_residual)
+        args = _argument_keys(bindings)
+        if NotImplemented in args:
+            return False
+        if device.is_cuda:
+            kernel = self._tiled_elasticity_kernel
+            block_dim = self._tiled_elasticity_particles_per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE
+        else:
+            kernel, block_dim = solve_elasticity, 1
+        key = (
+            kernel,
+            kernel.module.load(device, block_dim),
+            apply_unconstrained_color.module.load(device, 256 if device.is_cuda else 1),
+            tuple((id(group), group, group.size) for group in groups),
+            block_dim,
+            args,
+        )
+        # Retain the bindings together with the graph whose nodes reference them.
+        pos_id = id(pos)
+        previous = self._particle_sweep_graphs.get(pos_id)
+        if previous is None or previous[0] != key:
+            if previous is None and len(self._particle_sweep_graphs) == 2:
+                self._particle_sweep_graphs.pop(next(iter(self._particle_sweep_graphs)))
+            self._particle_sweep_graphs[pos_id] = (key, self._particle_sweep_step, None, bindings)
+            return False
+        _, first_step, sweep, retained = previous
+        if sweep is None:
+            # Avoid building graphs for one-off bindings or a timestep that changes every step.
+            if first_step == self._particle_sweep_step:
+                return False
+            # All kernels have already run eagerly with these bindings. Record separate nodes so
+            # even adjacent vertices in a caller-supplied color see the preceding color's positions.
+            if device.is_cpu:
+                # Record ordinary CPU kernels individually. CPU graph capture is process-wide.
+                record = partial(wp.launch, record_cmd=True)
+                commands = []
+                for group in groups:
+                    commands.append(self._launch_particle_elasticity(record, group, dt, elastic_inputs, world_residual))
+                    commands.append(self._publish_particle_color(record, group, pos))
+                sweep = tuple(commands)
+            else:
+                with wp.ScopedCapture(device=device, force_module_load=False) as capture:
+                    for group in groups:
+                        self._launch_particle_elasticity(wp.launch, group, dt, elastic_inputs, world_residual)
+                        self._publish_particle_color(wp.launch, group, pos)
+                sweep = capture.graph
+            self._particle_sweep_graphs[pos_id] = (key, first_step, sweep, retained)
+        if device.is_cpu:
+            for command in sweep:
+                command.launch()
+        else:
+            wp.capture_launch(sweep)
+        return True
+
     def _solve_particle_iteration(
         self,
         state_in: State,
@@ -4171,6 +4329,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         contacts: Contacts | None,
         dt: float,
         world_residual: wp.array[float] | None = None,
+        anchor_angles: wp.array[float] | None = None,
     ):
         """Solve one VBD iteration for particles."""
         model = self.model
@@ -4198,12 +4357,46 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             else None
         )
 
-        # Zero out forces and hessians
-        self.particle_forces.zero_()
-        self.particle_hessians.zero_()
+        elastic_inputs = (
+            self.particle_q_prev,
+            state_in.particle_q,
+            self.model.particle_mass,
+            self.inertia,
+            self.model.particle_flags,
+            self.model.tri_indices,
+            self.model.tri_poses,
+            self.model.tri_materials,
+            self.model.tri_areas,
+            self.model.edge_indices,
+            self.model.edge_rest_angle,
+            self.model.edge_rest_length,
+            self.model.edge_bending_properties,
+            self.model.tet_indices,
+            self.model.tet_poses,
+            self.model.tet_materials,
+            self.particle_adjacency,
+            self.particle_forces,
+            self.particle_hessians,
+            self.model.particle_world,
+        )
+        if not self.use_particle_tile_solve:
+            elastic_inputs += (anchor_angles,)
+        if (
+            (self.device.is_cpu or self.use_particle_tile_solve)
+            and contacts is None
+            and not self.particle_enable_self_contact
+            and not model.attachment_particle_body_count
+            and not model.spring_count
+            and self._replay_particle_elasticity(dt, elastic_inputs, state_in.particle_q, world_residual)
+        ):
+            return
+
+        color_count = len(model.particle_color_groups)
+        if len(self._particle_color_launches) != color_count:
+            self._particle_color_launches = [LaunchCache() for _ in range(color_count)]
 
         # Iterate over color groups
-        for color in range(len(self.model.particle_color_groups)):
+        for color, launch in enumerate(self._particle_color_launches):
             if model.attachment_particle_body_count > 0:
                 wp.launch(
                     kernel=accumulate_body_particle_attachment_force_and_hessian,
@@ -4346,81 +4539,14 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     device=self.device,
                     max_blocks=self.model.device.sm_count,
                 )
-            if self.use_particle_tile_solve:
-                particle_count_in_color = self.model.particle_color_groups[color].size
-                per_block = self._tiled_elasticity_particles_per_block
-                blocks = (particle_count_in_color + per_block - 1) // per_block
-                wp.launch(
-                    kernel=self._tiled_elasticity_kernel,
-                    dim=blocks * per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-                    block_dim=per_block * TILE_SIZE_TRI_MESH_ELASTICITY_SOLVE,
-                    inputs=[
-                        dt,
-                        self.model.particle_color_groups[color],
-                        self.particle_q_prev,
-                        state_in.particle_q,
-                        self.model.particle_mass,
-                        self.inertia,
-                        self.model.particle_flags,
-                        self.model.tri_indices,
-                        self.model.tri_poses,
-                        self.model.tri_materials,
-                        self.model.tri_areas,
-                        self.model.edge_indices,
-                        self.model.edge_rest_angle,
-                        self.model.edge_rest_length,
-                        self.model.edge_bending_properties,
-                        self.model.tet_indices,
-                        self.model.tet_poses,
-                        self.model.tet_materials,
-                        self.particle_adjacency,
-                        self.particle_forces,
-                        self.particle_hessians,
-                        self.model.particle_world,
-                    ],
-                    outputs=[
-                        self.particle_displacements,
-                        world_residual,
-                    ],
-                    device=self.device,
-                )
+            group = model.particle_color_groups[color]
+            self._launch_particle_elasticity(launch, group, dt, elastic_inputs, world_residual)
+            if self.particle_enable_self_contact or (self.rigid_soft_enable_dat and contacts is not None):
+                self._penetration_free_truncation(state_in, contacts)
             else:
-                wp.launch(
-                    kernel=solve_elasticity,
-                    dim=self.model.particle_color_groups[color].size,
-                    inputs=[
-                        dt,
-                        self.model.particle_color_groups[color],
-                        self.particle_q_prev,
-                        state_in.particle_q,
-                        self.model.particle_mass,
-                        self.inertia,
-                        self.model.particle_flags,
-                        self.model.tri_indices,
-                        self.model.tri_poses,
-                        self.model.tri_materials,
-                        self.model.tri_areas,
-                        self.model.edge_indices,
-                        self.model.edge_rest_angle,
-                        self.model.edge_rest_length,
-                        self.model.edge_bending_properties,
-                        self.model.tet_indices,
-                        self.model.tet_poses,
-                        self.model.tet_materials,
-                        self.particle_adjacency,
-                        self.particle_forces,
-                        self.particle_hessians,
-                        self.model.particle_world,
-                    ],
-                    outputs=[
-                        self.particle_displacements,
-                        world_residual,
-                    ],
-                    device=self.device,
-                )
-            self._penetration_free_truncation(state_in, contacts)
-
-        wp.copy(state_out.particle_q, state_in.particle_q)
+                # Only this color changed. Publish its positions after the solve so all
+                # same-color neighbors still see the same inputs for this sweep.
+                self._publish_particle_color(launch, group, state_in.particle_q)
 
     def _update_tendon_routing(self, state_in: State, dt: float, report_diagnostics: bool) -> None:
         """Update VBD routed-tendon geometry and rolling rest transfer for this iteration."""
@@ -5237,7 +5363,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         No arrays are copied: internal rigid iterations update
         ``state_in.body_q`` in place, externally integrated rigid bodies are
         supplied through ``state_out``. Particle VBD updates ``state_in.particle_q``
-        in place; ``state_out`` is only synchronized at the end of each iteration.
+        in place and publishes the final iterate to ``state_out``.
         """
         view = State()
         if self.integrate_with_external_rigid_solver:
