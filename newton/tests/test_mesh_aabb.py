@@ -51,6 +51,17 @@ class TestMeshShapeAABB(unittest.TestCase):
         hi = pipeline.narrow_phase.shape_aabb_upper.numpy()[shape_idx]
         return lo, hi
 
+    def test_flat_mesh_signed_bounds(self):
+        """Preserve the signs of zero extrema when reducing a flat mesh."""
+        vertices = np.zeros((17, 3), dtype=np.float32)
+        vertices[:, 0] = np.arange(17)
+        vertices[1::2, 1] = 1.0
+        vertices[4, 2] = -0.0
+        mesh = Mesh(vertices, [0, 1, 2], compute_inertia=False)
+        reference = vertices.astype(np.float64)
+        bounds = np.array([reference.min(axis=0), reference.max(axis=0)])
+        self.assertEqual(np.asarray(mesh._get_local_bounds()).tobytes(), bounds.tobytes())
+
     def test_axis_aligned_mesh_tight_aabb(self):
         """Axis-aligned box mesh AABB should be close to the actual box extents."""
         hx, hy, hz = 0.2, 0.2, 0.05
