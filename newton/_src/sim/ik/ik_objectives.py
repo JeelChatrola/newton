@@ -330,9 +330,8 @@ class IKObjectivePosition(IKObjective):
             self.e_arrays = []
             for component in range(3):
                 e = np.zeros((self.n_batch, self.total_residuals), dtype=np.float32)
-                for prob_idx in range(self.n_batch):
-                    e[prob_idx, self.residual_offset + component] = 1.0
-                self.e_arrays.append(wp.array(e.flatten(), dtype=wp.float32, device=self.device))
+                e[:, self.residual_offset + component] = 1.0
+                self.e_arrays.append(wp.array(e.ravel(), dtype=wp.float32, device=self.device, copy=False))
 
     def supports_analytic(self) -> bool:
         """Return ``True`` because this objective has an analytic Jacobian."""
@@ -627,10 +626,8 @@ class IKObjectiveJointLimit(IKObjective):
         self._require_batch_layout()
         if jacobian_mode == IKJacobianType.AUTODIFF:
             e = np.zeros((self.n_batch, self.total_residuals), dtype=np.float32)
-            for prob_idx in range(self.n_batch):
-                for dof_idx in range(self.n_dofs):
-                    e[prob_idx, self.residual_offset + dof_idx] = 1.0
-            self.e_array = wp.array(e.flatten(), dtype=wp.float32, device=self.device)
+            e[:, self.residual_offset : self.residual_offset + self.n_dofs] = 1.0
+            self.e_array = wp.array(e.ravel(), dtype=wp.float32, device=self.device, copy=False)
 
         dof_to_coord_np = np.full(self.n_dofs, -1, dtype=np.int32)
         q_start_np = model.joint_q_start.numpy()
@@ -940,9 +937,8 @@ class IKObjectiveRotation(IKObjective):
             self.e_arrays = []
             for component in range(3):
                 e = np.zeros((self.n_batch, self.total_residuals), dtype=np.float32)
-                for prob_idx in range(self.n_batch):
-                    e[prob_idx, self.residual_offset + component] = 1.0
-                self.e_arrays.append(wp.array(e.flatten(), dtype=wp.float32, device=self.device))
+                e[:, self.residual_offset + component] = 1.0
+                self.e_arrays.append(wp.array(e.ravel(), dtype=wp.float32, device=self.device, copy=False))
 
     def supports_analytic(self) -> bool:
         """Return ``True`` because this objective has an analytic Jacobian."""
