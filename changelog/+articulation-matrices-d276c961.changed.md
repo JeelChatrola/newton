@@ -1,0 +1,1 @@
+Speed up CUDA graph replay of `newton.eval_jacobian()` and `newton.eval_inverse_dynamics_passive()`, and CUDA evaluation of `newton.eval_mass_matrix()` with a supplied Jacobian. No migration is required.

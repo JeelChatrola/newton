@@ -3292,7 +3292,7 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
             )
 
     def test_eval_inverse_dynamics_passive_cuda_graph_capture(self):
-        """Internally allocated scratch remains valid in a captured graph."""
+        """Match the coupled mass matrix on graph replay with internally allocated scratch."""
         if self.device is None or not self.device.is_cuda:
             self.skipTest("CUDA graph capture requires a CUDA device")
         if not wp.is_mempool_enabled(self.device):
@@ -3300,7 +3300,7 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
 
         builder = self._build_two_link_articulation(
             gravity=wp.vec3(0.0, -9.81, 0.0),
-            floating_base=False,
+            floating_base=True,
             joint_type="revolute",
             joint_axis=wp.vec3(0.0, 0.0, 1.0),
             link_coms=[wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0)],
@@ -3324,7 +3324,10 @@ class TestInverseDynamicsAPI(TestInverseDynamicsBase):
 
         wp.capture_launch(capture.graph)
         wp.capture_launch(capture.graph)
-        self.assertTrue(np.all(np.isfinite(arrays.mass_matrix.numpy())))
+        # Both links move with the base. The hinge shares its rotation about Z.
+        expected = np.diag([2.0] * 6 + [1.0])
+        expected[5, 6] = expected[6, 5] = 1.0
+        np.testing.assert_array_equal(arrays.mass_matrix.numpy()[0], expected)
         self.assertTrue(np.all(np.isfinite(arrays.gravity_force.numpy())))
         self.assertTrue(np.all(np.isfinite(arrays.coriolis_force.numpy())))
 
