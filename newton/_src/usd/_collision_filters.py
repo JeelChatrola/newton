@@ -59,11 +59,13 @@ def _apply_collision_groups(
         inverted_groups: set[str] = set()
         groups_by_merge_name: dict[str, set[str]] = collections.defaultdict(set)
         group_merge_names: dict[str, str] = {}
-        for prim in stage.Traverse():
-            if not prim.IsA(UsdPhysics.CollisionGroup):
-                continue
-            group = UsdPhysics.CollisionGroup(prim)
-            group_path = str(prim.GetPath())
+        # The native table already enumerates the collision groups under the
+        # stage's default traversal predicate. Resolve their metadata and indices together.
+        group_indices: dict[str, int] = {}
+        for index, path in enumerate(collision_group_table.GetGroups()):
+            group_path = str(path)
+            group_indices.setdefault(group_path, index)
+            group = UsdPhysics.CollisionGroup(stage.GetPrimAtPath(path))
             if group.GetInvertFilteredGroupsAttr().Get():
                 inverted_groups.add(group_path)
             merge_name = group.GetMergeGroupNameAttr().Get() or ""
@@ -71,13 +73,23 @@ def _apply_collision_groups(
             if merge_name:
                 groups_by_merge_name[merge_name].add(group_path)
 
+        try:
+            indices_by_membership = {
+                groups: tuple(group_indices[group] for group in groups) for groups in colliders_by_groups
+            }
+        except KeyError:
+            # A callback may have removed a group since descriptor collection.
+            indices_by_membership = {
+                groups: tuple(Sdf.Path(group) for group in groups) for groups in colliders_by_groups
+            }
+        is_collision_enabled = collision_group_table.IsCollisionEnabled
+
         def _groups_collide(groups_a: tuple[str, ...], groups_b: tuple[str, ...]) -> bool:
             if groups_a and groups_b:
-                return all(
-                    collision_group_table.IsCollisionEnabled(Sdf.Path(group_a), Sdf.Path(group_b))
-                    for group_a in groups_a
-                    for group_b in groups_b
-                )
+                left, right = indices_by_membership[groups_a], indices_by_membership[groups_b]
+                if len(left) == len(right) == 1:
+                    return is_collision_enabled(left[0], right[0])
+                return all(is_collision_enabled(index_a, index_b) for index_a in left for index_b in right)
             groups = groups_a or groups_b
             for group_path in groups:
                 merge_name = group_merge_names.get(group_path, "")
