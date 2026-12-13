@@ -785,18 +785,21 @@ class IKOptimizerLM:
             lam = lambda_values[row]
 
             Jt = wp.tile_transpose(J)
-            JtJ = wp.tile_zeros(shape=(DOF, DOF), dtype=wp.float32)
-            wp.tile_matmul(Jt, J, JtJ)
+            JtJ = wp.tile_matmul(Jt, J)
 
             diag = wp.tile_full(shape=(DOF,), value=lam)
             A = wp.tile_diag_add(JtJ, diag)
             g = wp.tile_reshape(wp.tile_matmul(Jt, r), shape=(DOF,))
 
-            rhs = wp.tile_map(wp.neg, g)
-            L = wp.tile_cholesky(A)
-            delta = wp.tile_cholesky_solve(L, rhs)
+            delta = wp.tile_map(wp.neg, g)
+            wp.tile_cholesky_inplace(A)
+            wp.tile_cholesky_solve_inplace(A, delta)
             wp.tile_store(dq_dof[row], delta)
-            lambda_delta = wp.tile_map(wp.mul, delta, lam)
+
+            # Keep this product separately rounded. Fusing it with the
+            # subtraction can change the predicted reduction on CUDA.
+            lambda_delta = wp.tile_empty(shape=(DOF,), dtype=wp.float32, storage="shared")
+            wp.tile_assign(lambda_delta, wp.tile_map(wp.mul, delta, lam))
 
             diff = wp.tile_map(wp.sub, lambda_delta, g)
             prod = wp.tile_map(wp.mul, delta, diff)

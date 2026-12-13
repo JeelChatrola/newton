@@ -1,1 +1,1 @@
-Speed up batched Levenberg-Marquardt inverse kinematics on CUDA using Warp tile operations. No migration is required.
+Speed up batched Levenberg-Marquardt inverse kinematics on CUDA using Warp tile operations and in-place Cholesky solves. No migration is required.
