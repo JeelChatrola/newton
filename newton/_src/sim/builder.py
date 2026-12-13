@@ -79,6 +79,7 @@ from ..geometry.inertia import (
     _INERTIA_ABS_FLOOR,
     _INERTIA_REL_TOL,
     _inverse_inertia,
+    _transform_inertia_host,
     _validate_hollow_thickness,
     compute_body_inverses_kernel,
     validate_and_correct_inertia_kernel,
@@ -14311,15 +14312,20 @@ class ModelBuilder:
         if new_mass == 0.0:  # no mass
             return
 
-        new_com = (self.body_com[i] * self.body_mass[i] + p * m) / new_mass
+        # Centered, unrotated shapes already express both tensors about the
+        # same origin and axes. This is the common case for primitive bodies.
+        if not any(p) and not any(self.body_com[i]) and tuple(q) == (0.0, 0.0, 0.0, 1.0):
+            new_com = wp.vec3()
+            new_inertia = self.body_inertia[i] + inertia
+        else:
+            new_com = (self.body_com[i] * self.body_mass[i] + p * m) / new_mass
 
-        # shift inertia to new COM
-        com_offset = new_com - self.body_com[i]
-        shape_offset = new_com - p
+            # shift inertia to new COM
+            com_offset = new_com - self.body_com[i]
+            shape_offset = new_com - p
 
-        new_inertia = transform_inertia(
-            self.body_mass[i], self.body_inertia[i], com_offset, wp.quat_identity()
-        ) + transform_inertia(m, inertia, shape_offset, q)
+            new_inertia = _transform_inertia_host(self.body_mass[i], self.body_inertia[i], com_offset, None)
+            new_inertia += _transform_inertia_host(m, inertia, shape_offset, q)
 
         self.body_mass[i] = new_mass
         self.body_inertia[i] = new_inertia

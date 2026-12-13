@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import ctypes
 import math
+import struct
 import warnings
 from numbers import Real
 
@@ -13,6 +15,7 @@ import numpy as np
 import warp as wp
 
 from ..core._warnings import _external_warning_stacklevel
+from ..core.host_transform import _builtin
 from ..exceptions import NewtonWarning
 from .types import (
     GeoType,
@@ -49,9 +52,28 @@ _INERTIA_SYMMETRY_ATOL = 1.0e-8
 
 _MESH_INERTIA_TILE_SIZE = 256
 
+# Read diagonal elements as floats and off-diagonal elements as raw bits.
+# This lets signed zeros keep the same handling as the NumPy path.
+_INERTIA_DIAGONAL = struct.Struct("=fIIIfIIIf")
+_INERTIA_PACKED = struct.Struct("=9f")
+_MIN_INVERTIBLE_FLOAT32 = 1.0 / float(np.finfo(np.float32).max)
+
 
 def _inverse_inertia(inertia: wp.mat33) -> wp.mat33:
     """Invert on the host in float64, preserving Warp's zero result for singular tensors."""
+    if type(inertia) is wp.mat33:
+        xx, xy, xz, yx, yy, yz, zx, zy, zz = _INERTIA_DIAGONAL.unpack(inertia)
+        if not (xy | xz | yx | yz | zx | zy) and (
+            _MIN_INVERTIBLE_FLOAT32 <= xx < math.inf
+            and _MIN_INVERTIBLE_FLOAT32 <= yy < math.inf
+            and _MIN_INVERTIBLE_FLOAT32 <= zz < math.inf
+            # Exact cancellation yields negative zero when rounding downward.
+            and math.copysign(1.0, xx - xx) > 0.0
+        ):
+            return wp.mat33.from_buffer_copy(
+                _INERTIA_PACKED.pack(1.0 / xx, 0.0, 0.0, 0.0, 1.0 / yy, 0.0, 0.0, 0.0, 1.0 / zz)
+            )
+
     try:
         return wp.mat33(np.linalg.inv(np.asarray(inertia, dtype=np.float64).reshape(3, 3)))
     except np.linalg.LinAlgError:
@@ -80,6 +102,16 @@ def _eig_inertia(inertia: wp.mat33):
     # avoids reciprocal overflow for subnormal float32 scales.
     vectors, values = wp.eig3(wp.mat33d(inertia) / wp.float64(scale))
     return wp.mat33(vectors), wp.vec3(values * wp.float64(scale))
+
+
+@wp.func
+def _inertia_eigenvalues(inertia: wp.mat33) -> wp.vec3:
+    # Validation symmetrizes first and only needs the principal moments.
+    # Aligned principal axes yield them directly, including repeated moments.
+    if inertia[0, 1] == 0.0 and inertia[0, 2] == 0.0 and inertia[1, 2] == 0.0:
+        return wp.vec3(inertia[0, 0], inertia[1, 1], inertia[2, 2])
+    _vectors, values = _eig_inertia(inertia)
+    return values
 
 
 @wp.kernel(enable_backward=False, module="unique")
@@ -690,6 +722,38 @@ def transform_inertia(mass: float, inertia: wp.mat33, offset: wp.vec3, quat: wp.
     )
 
 
+_IDENTITY33 = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+
+
+def _transform_inertia_host(mass: float, inertia: wp.mat33, offset: wp.vec3, quat: wp.quat | None) -> wp.mat33:
+    """Apply the same native float32 operations as :func:`transform_inertia` during model construction."""
+    if type(inertia) is not wp.mat33 or type(offset) is not wp.vec3 or (quat is not None and type(quat) is not wp.quat):
+        return transform_inertia(mass, inertia, offset, wp.quat_identity() if quat is None else quat)
+    rotation = _IDENTITY33
+    transpose = _IDENTITY33
+    if quat is not None:
+        rotation = wp.mat33()
+        transpose = wp.mat33()
+        _builtin("wp_builtin_quat_to_matrix_quatf")(quat, ctypes.byref(rotation))
+        _builtin("wp_builtin_transpose_mat33f")(rotation, ctypes.byref(transpose))
+    rotated = wp.mat33()
+    multiply = _builtin("wp_builtin_mul_mat33f_mat33f")
+    multiply(rotation, inertia, ctypes.byref(rotated))
+    multiply(rotated, transpose, ctypes.byref(rotated))
+
+    shift = wp.mat33()
+    outer = wp.mat33()
+    radius_squared = ctypes.c_float()
+    _builtin("wp_builtin_dot_vec3f_vec3f")(offset, offset, ctypes.byref(radius_squared))
+    _builtin("wp_builtin_outer_vec3f_vec3f")(offset, offset, ctypes.byref(outer))
+    scale = _builtin("wp_builtin_mul_float32_mat33f")
+    scale(radius_squared, _IDENTITY33, ctypes.byref(shift))
+    _builtin("wp_builtin_sub_mat33f_mat33f")(shift, outer, ctypes.byref(shift))
+    scale(ctypes.c_float(mass), shift, ctypes.byref(shift))
+    _builtin("wp_builtin_add_mat33f_mat33f")(rotated, shift, ctypes.byref(rotated))
+    return rotated
+
+
 def compute_inertia_shape(
     type: int,
     scale: Vec3,
@@ -1165,7 +1229,7 @@ def validate_and_correct_inertia_kernel(
         inertia = sym
 
         # Use eigendecomposition for proper validation
-        _eigvecs, eigvals = _eig_inertia(inertia)
+        eigvals = _inertia_eigenvalues(inertia)
 
         # Sort eigenvalues to get principal moments (I1 <= I2 <= I3)
         I1, I2, I3 = eigvals[0], eigvals[1], eigvals[2]
@@ -1210,7 +1274,7 @@ def validate_and_correct_inertia_kernel(
         # threshold/extra shift is small. Check the matrix after rounding and
         # keep the final shift representable at the tensor's scale.
         if was_corrected:
-            _eigvecs, eigvals = _eig_inertia(inertia)
+            eigvals = _inertia_eigenvalues(inertia)
             min_eig = wp.min(eigvals[0], wp.min(eigvals[1], eigvals[2]))
             if min_eig <= 0.0:
                 scale = wp.max(wp.abs(inertia[0, 0]), wp.max(wp.abs(inertia[1, 1]), wp.abs(inertia[2, 2])))
