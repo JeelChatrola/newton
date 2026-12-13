@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 import warp as wp
 
-from ..core.types import Devicelike
 from .articulation import eval_articulation_subtree_sum, eval_jacobian, eval_mass_matrix
 from .enums import JointType
 
@@ -63,58 +62,21 @@ def _free_joint_qdd_internal_at_rest_kernel(
 
 
 class _InverseDynamicsScratchBuffer:
-    """Internal scratch buffers for :func:`eval_inverse_dynamics_passive`.
-
-    Holds the RNEA per-body and per-DOF arrays, the mass-matrix Jacobian
-    scratch, and the constant-zero inputs that the compensation passes
-    feed into :func:`eval_rigid_tau` and :func:`eval_rigid_id`. All buffers
-    are sized for the topology supplied at construction time; rebuilding
-    the model with a different body, joint, articulation, or DOF count
-    requires a new instance.
-
-    Instances are allocated for one evaluation and released when it returns.
-    All attributes are internal implementation details.
-    """
+    """Scratch for the RNEA compensation passes in one inverse dynamics evaluation."""
 
     def __init__(
         self,
-        body_count: int,
-        articulation_count: int,
-        joint_dof_count: int,
-        joint_target_q_count: int,
-        max_dofs_per_articulation: int,
-        max_joints_per_articulation: int,
-        world_count: int,
-        device: Devicelike | None = None,
+        model: Model,
+        joint_S_s: wp.array[wp.spatial_vector],
+        body_I_s: wp.array[wp.spatial_matrix],
     ):
-        """Allocate scratch buffers for inverse dynamics.
+        bc = model.body_count
+        jdc = model.joint_dof_count
+        device = model.device
 
-        Args:
-            body_count: Total number of rigid bodies across all articulations
-                (matches :attr:`Model.body_count`).
-            articulation_count: Number of articulations (matches
-                :attr:`Model.articulation_count`).
-            joint_dof_count: Total number of joint DOFs across all
-                articulations (matches :attr:`Model.joint_dof_count`).
-            joint_target_q_count: Length of :attr:`Model.joint_target_q`
-                (matches :attr:`Model.joint_coord_count`), used to size the
-                constant-zero position-target input.
-            max_dofs_per_articulation: Per-articulation DOF count (inclusive
-                of floating-base root DOFs, if any). Matches
-                :attr:`Model.max_dofs_per_articulation`.
-            max_joints_per_articulation: Maximum number of joints in any
-                articulation, used to size the per-articulation Jacobian
-                scratch. Matches :attr:`Model.max_joints_per_articulation`.
-            world_count: Number of local simulation worlds, used to size the
-                local-and-global constant-zero gravity vector consumed by the
-                Coriolis compensation pass. Matches :attr:`Model.world_count`.
-            device: Warp device on which the buffers are allocated.
-        """
-        bc = body_count
-        ac = articulation_count
-        jdc = joint_dof_count
-        max_dofs = max_dofs_per_articulation
-        max_links = max_joints_per_articulation
+        # Reuse the motion subspaces and inertia storage from the mass matrix pass.
+        self.joint_S_s = joint_S_s
+        self.body_I_s = body_I_s
 
         # RNEA scratch (rewritten by every compensation pass).
         self.body_I_m = wp.empty(bc, dtype=wp.spatial_matrix, device=device)
@@ -123,24 +85,19 @@ class _InverseDynamicsScratchBuffer:
         self.joint_qdd_internal = wp.empty(jdc, dtype=wp.float32, device=device)
         self.body_qd_fk = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_solve_origin = wp.zeros(bc, dtype=wp.vec3, device=device)
-        self.joint_S_s = wp.empty(jdc, dtype=wp.spatial_vector, device=device)
-        self.body_I_s = wp.empty(bc, dtype=wp.spatial_matrix, device=device)
         self.body_v_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_f_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_a_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_ft_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
-
-        # Reused as the eval_mass_matrix Jacobian scratch.
-        self.J = wp.empty((ac, max_links * 6, max_dofs), dtype=wp.float32, device=device)
 
         # Constant-zero inputs (allocated once, never written). The position
         # target buffer is sized separately: it is indexed via
         # joint_target_q_start in coordinate space, so a DOF-sized buffer
         # would read out of bounds for free, ball, distance, or rod joints.
         self.zeros_dof = wp.zeros(jdc, dtype=wp.float32, device=device)
-        self.zeros_target_q = wp.zeros(joint_target_q_count, dtype=wp.float32, device=device)
+        self.zeros_target_q = wp.zeros(model.joint_target_q.shape[0], dtype=wp.float32, device=device)
         self.zeros_body = wp.zeros(bc, dtype=wp.spatial_vector, device=device)
-        self.zero_gravity = wp.zeros(world_count + 1, dtype=wp.vec3, device=device)
+        self.zero_gravity = wp.zeros(model.world_count + 1, dtype=wp.vec3, device=device)
 
 
 def _rnea_compensation_pass(
@@ -648,39 +605,21 @@ def eval_inverse_dynamics_passive(
 
     per_joint = model.device.is_cuda and model._fk_articulation_level_start is not None  # pyright: ignore[reportPrivateUsage]
     if mass_matrix is not None or not per_joint:
-        scratch = _InverseDynamicsScratchBuffer(
-            body_count=model.body_count,
-            articulation_count=model.articulation_count,
-            joint_dof_count=model.joint_dof_count,
-            joint_target_q_count=model.joint_target_q.shape[0],
-            max_dofs_per_articulation=model.max_dofs_per_articulation,
-            max_joints_per_articulation=model.max_joints_per_articulation,
-            world_count=model.world_count,
-            device=model.device,
-        )
+        joint_S_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
+        body_I_s = wp.empty(model.body_count, dtype=wp.spatial_matrix, device=model.device)
 
     if mass_matrix is not None:
-        # eval_jacobian zeros scratch.J internally; jcalc_motion_subspace
-        # fully overwrites every DOF of scratch.joint_S_s;
-        # compute_body_spatial_inertia fully overwrites every body's
-        # scratch.body_I_s; eval_mass_matrix zeros mass_matrix internally.
-        # No pre-zeroing required here.
-        eval_jacobian(model, state, J=scratch.J, joint_S_s=scratch.joint_S_s, mask=mask)
-        eval_mass_matrix(
-            model,
-            state,
-            H=mass_matrix,
-            J=scratch.J,
-            body_I_s=scratch.body_I_s,
-            joint_S_s=scratch.joint_S_s,
-            mask=mask,
-        )
+        J = eval_jacobian(model, state, joint_S_s=joint_S_s, mask=mask)
+        eval_mass_matrix(model, state, H=mass_matrix, J=J, body_I_s=body_I_s, mask=mask)
 
-    if per_joint:
-        if gravity_force is not None or coriolis_force is not None:
-            _compute_bias_forces_per_joint(model, state, gravity_force, coriolis_force, mask=mask)
+    if gravity_force is None and coriolis_force is None:
         return
 
+    if per_joint:
+        _compute_bias_forces_per_joint(model, state, gravity_force, coriolis_force, mask=mask)
+        return
+
+    scratch = _InverseDynamicsScratchBuffer(model, joint_S_s, body_I_s)
     if gravity_force is not None:
         _compute_gravity_force(model, state, gravity_force, scratch, mask=mask)
 

@@ -2129,14 +2129,7 @@ def _eval_mass_matrix(
 
     # Compute Jacobian if not provided
     if J is None:
-        max_links = model.max_joints_per_articulation
-        max_dofs = model.max_dofs_per_articulation
-        J = wp.zeros(
-            (model.articulation_count, max_links * 6, max_dofs),
-            dtype=float,
-            device=model.device,
-        )
-        eval_jacobian(model, state, J, joint_S_s=joint_S_s, mask=mask)
+        J = eval_jacobian(model, state, joint_S_s=joint_S_s, mask=mask)
 
     # Entries are independent in the forward pass. Keep shared adjoint accumulation serial.
     parallel = model.device.is_cuda and not (requires_grad or J.requires_grad or body_I_s.requires_grad)
