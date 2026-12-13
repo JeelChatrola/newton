@@ -61,6 +61,44 @@ def _free_joint_qdd_internal_at_rest_kernel(
     joint_qdd_internal[qd_start + 2] = a_internal[2]
 
 
+def _rnea_joint_motion(model: Model, state: State) -> tuple[wp.array[wp.float32], wp.array[wp.float32] | None]:
+    """Convert public velocities and zero accelerations to RNEA's joint frames."""
+    # FREE and DISTANCE each add a quaternion coordinate. With equal counts
+    # there is no frame shift, and both RNEA kernels accept None for zero qdd.
+    if model.joint_coord_count == model.joint_dof_count:
+        return state.joint_qd, None
+
+    from ..solvers.featherstone.kernels import convert_free_distance_joint_qd_public_to_internal  # noqa: PLC0415
+
+    device = model.device
+    joint_qd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
+    joint_qdd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
+    wp.launch(
+        convert_free_distance_joint_qd_public_to_internal,
+        dim=model.joint_count,
+        inputs=[
+            model.joint_type,
+            model.joint_parent,
+            model.joint_child,
+            model.joint_qd_start,
+            model.joint_X_p,
+            state.body_q,
+            model.body_com,
+            state.joint_qd,
+        ],
+        outputs=[joint_qd],
+        device=device,
+    )
+    wp.launch(
+        _free_joint_qdd_internal_at_rest_kernel,
+        dim=model.joint_count,
+        inputs=[model.joint_type, model.joint_qd_start, state.joint_qd],
+        outputs=[joint_qdd],
+        device=device,
+    )
+    return joint_qd, joint_qdd
+
+
 class _InverseDynamicsScratchBuffer:
     """Scratch for the RNEA compensation passes in one inverse dynamics evaluation."""
 
@@ -81,8 +119,6 @@ class _InverseDynamicsScratchBuffer:
         # RNEA scratch (rewritten by every compensation pass).
         self.body_I_m = wp.empty(bc, dtype=wp.spatial_matrix, device=device)
         self.body_q_com = wp.empty(bc, dtype=wp.transform, device=device)
-        self.joint_qd_internal = wp.empty(jdc, dtype=wp.float32, device=device)
-        self.joint_qdd_internal = wp.empty(jdc, dtype=wp.float32, device=device)
         self.body_qd_fk = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_solve_origin = wp.zeros(bc, dtype=wp.vec3, device=device)
         self.body_v_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
@@ -104,13 +140,12 @@ def _rnea_compensation_pass(
     model: Model,
     state: State,
     scratch: _InverseDynamicsScratchBuffer,
-    joint_qd: wp.array[wp.float32],
-    gravity: wp.array[wp.vec3],
+    gravity_only: bool,
     tau_out: wp.array[wp.float32],
     mask: wp.array[bool] | None = None,
 ) -> None:
     """Run one RNEA pass (forward + backward) and write a single bias
-    force (``g(q)``, ``C(q, q_dot)*q_dot``, or their sum) into
+    force (``g(q)`` or ``C(q, q_dot)*q_dot``) into
     ``tau_out``, reusing the buffers on ``scratch``.
 
     Requires ``state.body_q`` to be consistent with ``state.joint_q``;
@@ -119,9 +154,8 @@ def _rnea_compensation_pass(
 
     With public ``qdd = 0`` and the result sign-flipped to match the
     standard convention, the output is
-    ``g(q) = ∂U/∂q`` when ``joint_qd`` is zero (gravity only),
-    ``C(q, q_dot)*q_dot`` when ``gravity`` is zero (Coriolis only), or
-    their sum when both are non-zero.
+    ``g(q) = ∂U/∂q`` with zero velocity for the gravity pass and
+    ``C(q, q_dot)*q_dot`` with zero gravity for the Coriolis pass.
 
     When ``mask`` is provided, only articulations whose corresponding
     entry is ``True`` contribute to ``tau_out``; entries for unselected
@@ -133,7 +167,6 @@ def _rnea_compensation_pass(
     from ..solvers.featherstone.kernels import (  # noqa: PLC0415
         compute_spatial_inertia,
         convert_free_distance_joint_f_internal_to_public,
-        convert_free_distance_joint_qd_public_to_internal,
         eval_rigid_id,
         eval_rigid_tau,
     )
@@ -173,33 +206,10 @@ def _rnea_compensation_pass(
         device=device,
     )
 
-    # Convert input joint_qd from Newton's documented free-joint convention
-    # (linear = child-COM velocity in parent frame) to RNEA's internal
-    # body-origin convention (linear = body-origin velocity in parent frame).
-    # Non-free / non-distance joints are copied through unchanged.
-    wp.launch(
-        convert_free_distance_joint_qd_public_to_internal,
-        dim=model.joint_count,
-        inputs=[
-            model.joint_type,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_qd_start,
-            model.joint_X_p,
-            state.body_q,
-            model.body_com,
-            joint_qd,
-        ],
-        outputs=[scratch.joint_qd_internal],
-        device=device,
-    )
-    wp.launch(
-        _free_joint_qdd_internal_at_rest_kernel,
-        dim=model.joint_count,
-        inputs=[model.joint_type, model.joint_qd_start, joint_qd],
-        outputs=[scratch.joint_qdd_internal],
-        device=device,
-    )
+    if gravity_only:
+        joint_qd, joint_qdd = scratch.zeros_dof, None
+    else:
+        joint_qd, joint_qdd = _rnea_joint_motion(model, state)
 
     # RNEA forward pass: body bias wrenches in the spatial frame.
     wp.launch(
@@ -215,8 +225,8 @@ def _rnea_compensation_pass(
             model.joint_q_start,
             model.joint_qd_start,
             state.joint_q,
-            scratch.joint_qd_internal,
-            scratch.joint_qdd_internal,
+            joint_qd,
+            joint_qdd,
             model.joint_axis,
             model.joint_dof_dim,
             scratch.body_I_m,
@@ -224,7 +234,7 @@ def _rnea_compensation_pass(
             scratch.body_q_com,
             model.joint_X_p,
             model.body_world,
-            gravity,
+            model.gravity if gravity_only else scratch.zero_gravity,
         ],
         outputs=[
             scratch.body_qd_fk,
@@ -258,7 +268,7 @@ def _rnea_compensation_pass(
             scratch.zeros_target_q,  # joint_target_q
             scratch.zeros_dof,  # joint_target_qd
             state.joint_q,
-            scratch.joint_qd_internal,
+            joint_qd,
             scratch.zeros_dof,  # joint_f
             scratch.zeros_dof,  # joint_target_ke
             scratch.zeros_dof,  # joint_target_kd
@@ -323,9 +333,8 @@ def _compute_gravity_force(
         model,
         state,
         scratch,
-        scratch.zeros_dof,
-        model.gravity,
-        gravity_force,
+        gravity_only=True,
+        tau_out=gravity_force,
         mask=mask,
     )
 
@@ -349,9 +358,8 @@ def _compute_coriolis_force(
         model,
         state,
         scratch,
-        state.joint_qd,
-        scratch.zero_gravity,
-        coriolis_force,
+        gravity_only=False,
+        tau_out=coriolis_force,
         mask=mask,
     )
 
@@ -371,7 +379,6 @@ def _compute_bias_forces_per_joint(
     # Lazy import, see _rnea_compensation_pass.
     from ..solvers.featherstone.kernels import (  # noqa: PLC0415
         convert_free_distance_joint_f_internal_to_public,
-        convert_free_distance_joint_qd_public_to_internal,
         eval_rigid_id_bias_tau,
         eval_rigid_id_body_force,
         eval_rigid_id_joint_motion,
@@ -382,8 +389,6 @@ def _compute_bias_forces_per_joint(
     body_q_com = wp.empty(bc, dtype=wp.transform, device=device)
     body_solve_origin = wp.empty(bc, dtype=wp.vec3, device=device)
     body_f_s = wp.empty((bc, 2), dtype=wp.spatial_vector, device=device)
-    joint_qd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
-    joint_qdd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
     joint_S_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=device)
     joint_v_s = wp.empty(model.joint_count, dtype=wp.spatial_vector, device=device)
     joint_a_s = wp.empty(model.joint_count, dtype=wp.spatial_vector, device=device)
@@ -398,29 +403,7 @@ def _compute_bias_forces_per_joint(
         outputs=[body_q_com],
         device=device,
     )
-    wp.launch(
-        convert_free_distance_joint_qd_public_to_internal,
-        dim=model.joint_count,
-        inputs=[
-            model.joint_type,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_qd_start,
-            model.joint_X_p,
-            state.body_q,
-            model.body_com,
-            state.joint_qd,
-        ],
-        outputs=[joint_qd],
-        device=device,
-    )
-    wp.launch(
-        _free_joint_qdd_internal_at_rest_kernel,
-        dim=model.joint_count,
-        inputs=[model.joint_type, model.joint_qd_start, state.joint_qd],
-        outputs=[joint_qdd],
-        device=device,
-    )
+    joint_qd, joint_qdd = _rnea_joint_motion(model, state)
     wp.launch(
         eval_rigid_id_joint_motion,
         dim=model.joint_count,
