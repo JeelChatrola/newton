@@ -58,6 +58,7 @@ from typing import Any
 
 import warp as wp
 
+from .....core.launch import LaunchCache
 from .....core.types import override
 from ...config import ConfigBase, ConstrainedDynamicsConfig, ConstraintStabilizationConfig
 from ..core.data import DataKamino
@@ -1375,6 +1376,7 @@ class DualProblem:
                 Defaults to `False`.
         """
         # Ensure Jacobians are given if model is provided.
+        self._launch = LaunchCache()
         if model is not None and jacobians is None:
             raise ValueError("`jacobians` parameter must be provided if `model` parameter is specified.")
 
@@ -1749,7 +1751,7 @@ class DualProblem:
         if isinstance(jacobians, SparseSystemJacobians):
             wp.copy(self._data.v_f, self._data.v_b)
             J_cts = jacobians._J_cts.bsm
-            wp.launch(
+            self._launch(
                 _build_free_velocity_sparse,
                 dim=(self._size.num_worlds, J_cts.max_of_num_nzb),
                 inputs=[
@@ -1890,7 +1892,7 @@ class DualProblem:
         """
         Builds the generalized free-velocity vector (i.e. unconstrained) `u_f`.
         """
-        wp.launch(
+        self._launch(
             _build_generalized_free_velocity,
             dim=model.size.sum_of_num_bodies,
             inputs=[
@@ -1999,7 +2001,7 @@ class DualProblem:
                     ],
                     device=self.device,
                 )
-            wp.launch(
+            self._launch(
                 _build_free_velocity_bias_joint_kinematics,
                 dim=model.size.sum_of_num_joints,
                 inputs=[
@@ -2042,7 +2044,7 @@ class DualProblem:
             )
 
         if contacts is not None and contacts.model_max_contacts_host > 0:
-            wp.launch(
+            self._launch(
                 _build_free_velocity_bias_contacts,
                 dim=contacts.model_max_contacts_host,
                 inputs=[
