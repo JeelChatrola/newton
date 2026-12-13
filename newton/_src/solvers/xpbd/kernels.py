@@ -706,43 +706,38 @@ def apply_particle_deltas(
     v_out[tid] = v_new
 
 
-@wp.kernel
-def apply_body_deltas(
-    q_in: wp.array[wp.transform],
-    qd_in: wp.array[wp.spatial_vector],
+@wp.func
+def _body_delta_weight(tid: int, constraint_inv_weights: wp.array[float]):
+    if constraint_inv_weights:
+        inv_weight = constraint_inv_weights[tid]
+        if inv_weight > 0.0:
+            return 1.0 / inv_weight
+    return 1.0
+
+
+@wp.func
+def _apply_body_delta_row(
+    tid: int,
+    tf: wp.transform,
+    qd: wp.spatial_vector,
     body_com: wp.array[wp.vec3],
     body_I: wp.array[wp.mat33],
     body_inv_m: wp.array[float],
     body_inv_I: wp.array[wp.mat33],
-    deltas: wp.array[wp.spatial_vector],
-    constraint_inv_weights: wp.array[float],
+    delta: wp.spatial_vector,
+    weight: float,
     dt: float,
-    # outputs
-    q_out: wp.array[wp.transform],
-    qd_out: wp.array[wp.spatial_vector],
 ):
-    tid = wp.tid()
     inv_m = body_inv_m[tid]
     if inv_m == 0.0:
-        q_out[tid] = q_in[tid]
-        qd_out[tid] = qd_in[tid]
-        return
+        return tf, qd
     inv_I = body_inv_I[tid]
 
-    tf = q_in[tid]
-    delta = deltas[tid]
-
-    v0 = wp.spatial_top(qd_in[tid])
-    w0 = wp.spatial_bottom(qd_in[tid])
+    v0 = wp.spatial_top(qd)
+    w0 = wp.spatial_bottom(qd)
 
     p0 = wp.transform_get_translation(tf)
     q0 = wp.transform_get_rotation(tf)
-
-    weight = 1.0
-    if constraint_inv_weights:
-        inv_weight = constraint_inv_weights[tid]
-        if inv_weight > 0.0:
-            weight = 1.0 / inv_weight
 
     dp = wp.spatial_top(delta) * (inv_m * weight)
     dq = wp.spatial_bottom(delta) * weight
@@ -763,13 +758,77 @@ def apply_body_deltas(
     p1 = x_com + dp * dt
     p1 -= wp.quat_rotate(q1, com)
 
-    q_out[tid] = wp.transform(p1, q1)
-
     # update linear and angular velocity
     v1 = v0 + dp
     w1 = w0 + dw1
 
-    qd_out[tid] = wp.spatial_vector(v1, w1)
+    return wp.transform(p1, q1), wp.spatial_vector(v1, w1)
+
+
+@wp.kernel
+def apply_body_deltas(
+    q_in: wp.array[wp.transform],
+    qd_in: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_I: wp.array[wp.mat33],
+    body_inv_m: wp.array[float],
+    body_inv_I: wp.array[wp.mat33],
+    deltas: wp.array[wp.spatial_vector],
+    constraint_inv_weights: wp.array[float],
+    dt: float,
+    # outputs
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+    next_deltas: wp.array[wp.spatial_vector],
+    next_inv_weights: wp.array[float],
+):
+    tid = wp.tid()
+    delta = deltas[tid]
+    weight = _body_delta_weight(tid, constraint_inv_weights)
+    if next_deltas:
+        next_deltas[tid] = wp.spatial_vector()
+    if next_inv_weights:
+        next_inv_weights[tid] = 0.0
+    tf, qd = _apply_body_delta_row(
+        tid, q_in[tid], qd_in[tid], body_com, body_I, body_inv_m, body_inv_I, delta, weight, dt
+    )
+    q_out[tid] = tf
+    qd_out[tid] = qd
+
+
+@wp.kernel
+def apply_free_body_contact_deltas(
+    q_in: wp.array[wp.transform],
+    qd_in: wp.array[wp.spatial_vector],
+    body_com: wp.array[wp.vec3],
+    body_I: wp.array[wp.mat33],
+    body_inv_m: wp.array[float],
+    body_inv_I: wp.array[wp.mat33],
+    deltas: wp.array[wp.spatial_vector],
+    constraint_inv_weights: wp.array[float],
+    dt: float,
+    # outputs
+    q_out: wp.array[wp.transform],
+    qd_out: wp.array[wp.spatial_vector],
+):
+    # Free joints add no positional impulses. The second application still
+    # normalizes orientation and writes the solver's other public state buffer.
+    tid = wp.tid()
+    delta = deltas[tid]
+    weight = _body_delta_weight(tid, constraint_inv_weights)
+    deltas[tid] = wp.spatial_vector()
+    if constraint_inv_weights:
+        constraint_inv_weights[tid] = 0.0
+    tf, qd = _apply_body_delta_row(
+        tid, q_in[tid], qd_in[tid], body_com, body_I, body_inv_m, body_inv_I, delta, weight, dt
+    )
+    q_out[tid] = tf
+    qd_out[tid] = qd
+    tf_next, qd_next = _apply_body_delta_row(
+        tid, tf, qd, body_com, body_I, body_inv_m, body_inv_I, wp.spatial_vector(), 1.0, dt
+    )
+    q_in[tid] = tf_next
+    qd_in[tid] = qd_next
 
 
 @wp.kernel
@@ -785,6 +844,21 @@ def apply_body_delta_velocities(
         if inv_weight > 0.0:
             weight = 1.0 / inv_weight
     wp.atomic_add(qd_out, tid, deltas[tid] * weight)
+
+
+@wp.kernel
+def prepare_body_scratch(
+    body_f: wp.array[wp.spatial_vector],
+    force_out: wp.array[wp.spatial_vector],
+    deltas: wp.array[wp.spatial_vector],
+    contact_inv_weight: wp.array[float],
+):
+    """Copy external forces and clear the per-body projection accumulators."""
+    body = wp.tid()
+    force_out[body] = body_f[body]
+    deltas[body] = wp.spatial_vector()
+    if contact_inv_weight:
+        contact_inv_weight[body] = 0.0
 
 
 @wp.kernel
@@ -1850,7 +1924,6 @@ def _solve_body_contact_positions(
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
     shape_type: wp.array[int],
-    contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
     contact_surface_velocity: wp.vec3,
@@ -1879,10 +1952,6 @@ def _solve_body_contact_positions(
         contact is active (it counts toward the per-body contact weighting),
         otherwise 0 with zero corrections.
     """
-
-    count = contact_count[0]
-    if tid >= count:
-        return wp.spatial_vector(), wp.spatial_vector(), 0
 
     shape_a = contact_shape0[tid]
     shape_b = contact_shape1[tid]
@@ -2151,6 +2220,8 @@ def solve_body_contact_positions(
 ):
     """Solve rigid contacts and scatter their corrections into per-body deltas with atomics."""
     tid = wp.tid()
+    if tid >= contact_count[0]:
+        return
     surface_velocity = wp.vec3(0.0)
     if contact_surface_velocity:
         surface_velocity = contact_surface_velocity[tid]
@@ -2163,7 +2234,6 @@ def solve_body_contact_positions(
         body_I_inv,
         shape_body,
         shape_type,
-        contact_count,
         contact_point0,
         contact_point1,
         surface_velocity,
@@ -2245,6 +2315,8 @@ def solve_body_contact_positions_per_contact(
     per body in a fixed order, so this path needs no atomics.
     """
     tid = wp.tid()
+    if tid >= contact_count[0]:
+        return
     surface_velocity = wp.vec3(0.0)
     if contact_surface_velocity:
         surface_velocity = contact_surface_velocity[tid]
@@ -2257,7 +2329,6 @@ def solve_body_contact_positions_per_contact(
         body_I_inv,
         shape_body,
         shape_type,
-        contact_count,
         contact_point0,
         contact_point1,
         surface_velocity,

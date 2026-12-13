@@ -513,6 +513,30 @@ def test_lbfgs_convergence_descendant_free_distance(test, device, joint_type):
             test.assertLess(rot_err_1, 3e-2, f"[{joint_type}] problem {prob} final rotation error too high")
 
 
+def test_lbfgs_custom_analytic_residuals(test, device):
+    """Evaluate a stateful objective again for the analytic gradient."""
+
+    class ChangingWeight(ik.IKObjectivePosition):
+        def compute_residuals(self, *args, **kwargs):
+            self.weight += 1.0
+            super().compute_residuals(*args, **kwargs)
+
+    with wp.ScopedDevice(device):
+        model = _build_two_link_planar(device)
+        target = wp.array([[1.0, 0.5, 0.0]], dtype=wp.vec3)
+        args = (model.body_count - 1, wp.vec3(0.5, 0.0, 0.0), target)
+
+        def first_step(objective):
+            solver = ik.IKOptimizerLBFGS(model, 1, [objective], jacobian_mode=ik.IKJacobianType.ANALYTIC)
+            q = wp.zeros((1, model.joint_coord_count), dtype=float)
+            solver.step(q, q, iterations=1)
+            return q.numpy()
+
+        # The cost uses weight 2 and the first gradient uses weight 3.
+        expected = first_step(ik.IKObjectivePosition(*args, weight=3.0))
+        np.testing.assert_array_equal(first_step(ChangingWeight(*args)), expected)
+
+
 def test_lbfgs_line_search_costs(test, device):
     """Reject a cost-increasing line-search step with autodiff Jacobians."""
     with wp.ScopedDevice(device):
@@ -552,6 +576,7 @@ class TestLBFGSIK(unittest.TestCase):
 
 # Register L-BFGS convergence tests
 add_function_test(TestLBFGSIK, "test_lbfgs_line_search_costs", test_lbfgs_line_search_costs, devices)
+add_function_test(TestLBFGSIK, "test_lbfgs_custom_analytic_residuals", test_lbfgs_custom_analytic_residuals, devices)
 add_function_test(TestLBFGSIK, "test_lbfgs_convergence_autodiff", test_lbfgs_convergence_autodiff, devices)
 add_function_test(TestLBFGSIK, "test_lbfgs_convergence_analytic", test_lbfgs_convergence_analytic, devices)
 add_function_test(TestLBFGSIK, "test_lbfgs_convergence_mixed", test_lbfgs_convergence_mixed, devices)

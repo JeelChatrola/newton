@@ -12,6 +12,7 @@ import newton
 from newton import NewtonDeprecationWarning
 from newton._src.solvers.style3d import contact as contact_kernels
 from newton._src.solvers.style3d import kernels as style3d_kernels
+from newton._src.solvers.style3d import linear_solver as linear
 from newton._src.solvers.style3d.affine_body import AffineBody
 from newton._src.solvers.style3d.builder import PDMatrixBuilder, _compute_max_neighbors
 from newton._src.solvers.style3d.collision import Collision
@@ -329,6 +330,38 @@ def test_high_valence_pd_matrix(test, device):
             _assert_pd_matrix(test, model, solver)
 
 
+def test_pcg_reads_current_hessian_products(test, device):
+    """Match the residual and search direction with the recorded differentiable solve."""
+    dim = 8
+    matrix = linear.SparseMatrixELL()
+    matrix.num_nz = wp.zeros(dim, dtype=int, device=device)
+    matrix.nz_ell = wp.zeros((2, dim), dtype=linear.NonZeroEntry, device=device)
+    diagonal = wp.empty(dim, dtype=float, device=device)
+    rhs = wp.empty(dim, dtype=wp.vec3, device=device)
+    guess = wp.empty_like(rhs)
+    wp.launch(linear.generate_test_data_kernel, dim, [dim, 5.0, matrix, diagonal, rhs, guess], device=device)
+    first = wp.full(dim, wp.vec3(0.01), dtype=wp.vec3, device=device)
+    second = wp.full(dim, wp.vec3(0.02), dtype=wp.vec3, device=device)
+
+    def solve():
+        pcg = linear.PcgSolver(dim, device, maxIter=4)
+        results = []
+        for iterations in (4, 2):
+            inverse = wp.full(dim, 1.0 / (iterations + 1), dtype=float, device=device)
+            x = wp.empty_like(guess)
+            # x0 and each iteration may have different product storage or no contribution.
+            products = iter([first, second, None, second, first])
+            pcg.solve(matrix, diagonal, guess, rhs, inverse, x, iterations, lambda _, products=products: next(products))
+            results.extend(a.numpy().copy() for a in (x, pcg.r, pcg.z, pcg.p, pcg.Ap, pcg.rTz, pcg.pTAp))
+        return results
+
+    eager = solve()
+    with wp.Tape():
+        recorded = solve()
+    for actual, expected in zip(eager, recorded, strict=True):
+        np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
 class TestSolverStyle3D(unittest.TestCase):
     @mock.patch.object(Collision, "_BROAD_PHASE_BUFFER_ROWS", 64)
     def test_deterministic_kernel_options(self):
@@ -393,6 +426,58 @@ class TestSolverStyle3D(unittest.TestCase):
             options = wp.get_module_options(module=module)
             self.assertEqual(options["deterministic"], wp.DeterministicMode.RUN_TO_RUN)
             self.assertEqual(options["deterministic_max_records"], record_bound)
+
+    def test_cpu_buffered_self_contact_candidates(self):
+        """Match ordered, capacity-limited BVH results after motion and a tree rebuild."""
+        with wp.ScopedDevice("cpu"):
+            builder = newton.ModelBuilder()
+            newton.solvers.SolverStyle3D.register_custom_attributes(builder)
+            newton.solvers.style3d.add_cloth_grid(
+                builder,
+                pos=(0, 0, 0),
+                rot=wp.quat_identity(),
+                vel=(0, 0, 0),
+                dim_x=15,
+                dim_y=16,
+                cell_x=0.05,
+                cell_y=0.05,
+                mass=0.03,
+            )
+            model = builder.finalize()
+            positions = wp.clone(model.particle_q)
+            cloth = newton.solvers.SolverStyle3D(model).collision
+            edges, faces = model.edge_indices, model.tri_indices
+            cloth.broad_phase_ef = wp.empty((4, len(edges)), dtype=int)
+            expected = [wp.empty_like(a) for a in (cloth.broad_phase_vf, cloth.broad_phase_ee, cloth.broad_phase_ef)]
+            points = positions.numpy().copy()
+            folded = points[:, 0] > 0.375
+            points[folded, 0] = 0.75 - points[folded, 0] + 0.001
+            points[folded, 2] += 0.002
+            for frame in range(3):
+                if frame == 2:
+                    cloth.rebuild_bvh(positions)
+                    points[folded, 0] += 0.05
+                points[:, 1] += 0.0001
+                positions.assign(points)
+                cloth.frame_begin(positions, model.particle_qd, 0.001)
+                if frame == 0:
+                    cached = cloth._buffered_queries.reference
+                    self.assertIsNotNone(cached)
+                elif frame == 1:
+                    self.assertIs(cloth._buffered_queries.reference, cached)
+                r = cloth.radius
+                cloth.tri_bvh.triangle_vs_point(positions, positions, faces, expected[0], True, 3 * r, r)
+                cloth.edge_bvh.edge_vs_edge(positions, edges, positions, edges, expected[1], True, 3 * r, r)
+                cloth.tri_bvh.aabb_vs_aabb(
+                    cloth.edge_bvh.lower_bounds, cloth.edge_bvh.upper_bounds, expected[2], r, False
+                )
+                for actual, oracle in zip(
+                    (cloth.broad_phase_vf, cloth.broad_phase_ee, cloth.broad_phase_ef), expected, strict=True
+                ):
+                    a, b = actual.numpy(), oracle.numpy()
+                    defined = np.arange(a.shape[0])[:, None] <= b[0]
+                    np.testing.assert_array_equal(a[defined], b[defined])
+                self.assertEqual(int(expected[2].numpy()[0].max()), 3)
 
     def test_capacity_matches_repeated_vertex_assembly(self):
         """Count self-target slots from repeated stencil positions as the kernels do."""
@@ -2006,6 +2091,13 @@ add_function_test(
     check_output=False,
 )
 
+add_function_test(
+    TestSolverStyle3D,
+    "test_pcg_reads_current_hessian_products",
+    test_pcg_reads_current_hessian_products,
+    devices=devices,
+    check_output=False,
+)
 
 add_function_test(
     TestSolverStyle3D,

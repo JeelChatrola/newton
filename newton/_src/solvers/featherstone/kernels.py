@@ -19,6 +19,9 @@ from ...sim.articulation import (
 )
 from ..semi_implicit.kernels_body import joint_force
 
+_DENSE_GEMM_LANES = 256
+_INERTIA_ROW_LANES = 128
+
 
 @wp.func
 def spatial_inertia(m: float, I: wp.mat33):
@@ -1759,6 +1762,63 @@ def eval_rigid_mass(
     spatial_mass(body_I_s, joint_start, joint_count, M_offset, M)
 
 
+@wp.kernel(enable_backward=False)
+def assemble_inertia_rows(
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    jacobian_start: wp.array[int],
+    mass_start: wp.array[int],
+    joint_ancestor: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_S_s: wp.array[wp.spatial_vector],
+    body_I_s: wp.array[wp.spatial_matrix],
+    jacobian: wp.array[float],
+    mass: wp.array[float],
+):
+    art, lane = wp.tid()
+    start = articulation_start[art]
+    end = articulation_end[art]
+    rows = 6 * (end - start)
+    first_dof = joint_qd_start[start]
+    dofs = joint_qd_start[end] - first_dof
+    for row in range(lane, rows, _INERTIA_ROW_LANES):
+        body = start + row // 6
+        component = row % 6
+        # Mass uses only the 6x6 body block. Leave off-diagonal storage intact.
+        inertia = body_I_s[body]
+        mass_row = mass_start[art] + row * rows + (row // 6) * 6
+        for col in range(6):
+            mass[mass_row + col] = inertia[component, col]
+        jacobian_row = jacobian_start[art] + row * dofs
+        ancestor = body
+        while ancestor != -1:
+            for dof in range(joint_qd_start[ancestor], joint_qd_start[ancestor + 1]):
+                jacobian[jacobian_row + (dof - first_dof)] = joint_S_s[dof][component]
+            ancestor = joint_ancestor[ancestor]
+
+
+@wp.func
+def _dense_gemm_dot(
+    i: int,
+    j: int,
+    m: int,
+    n: int,
+    p: int,
+    transpose_A: bool,
+    transpose_B: bool,
+    A_start: int,
+    B_start: int,
+    A: wp.array[float],
+    B: wp.array[float],
+):
+    total = float(0.0)
+    for k in range(p):
+        a_i = k * m + i if transpose_A else i * p + k
+        b_j = j * p + k if transpose_B else k * n + j
+        total += A[A_start + a_i] * B[B_start + b_j]
+    return total
+
+
 @wp.func
 def dense_gemm(
     m: int,
@@ -1771,25 +1831,11 @@ def dense_gemm(
     C_start: int,
     A: wp.array[float],
     B: wp.array[float],
-    # outputs
     C: wp.array[float],
 ):
-    # multiply a `m x p` matrix A by a `p x n` matrix B to produce a `m x n` matrix C
     for i in range(m):
         for j in range(n):
-            sum = float(0.0)
-            for k in range(p):
-                if transpose_A:
-                    a_i = k * m + i
-                else:
-                    a_i = i * p + k
-                if transpose_B:
-                    b_j = j * p + k
-                else:
-                    b_j = k * n + j
-                sum += A[A_start + a_i] * B[B_start + b_j]
-
-            C[C_start + i * n + j] = sum
+            C[C_start + i * n + j] = _dense_gemm_dot(i, j, m, n, p, transpose_A, transpose_B, A_start, B_start, A, B)
 
 
 def _create_inertia_matrix_func(num_joints: int, num_dofs: int):
@@ -1856,9 +1902,7 @@ def eval_dense_gemm_batched(
     B: wp.array[float],
     C: wp.array[float],
 ):
-    # on the CPU each thread computes the whole matrix multiply
-    # on the GPU each block computes the multiply with one output per-thread
-    batch = wp.tid()  # /kNumThreadsPerBlock;
+    batch = wp.tid()
 
     dense_gemm(
         m[batch],
@@ -1873,6 +1917,113 @@ def eval_dense_gemm_batched(
         B,
         C,
     )
+
+
+@wp.func_native(
+    """
+    if (transpose_b || p == 0 || a_values.strides[0] != sizeof(float) ||
+        b_values.strides[0] != sizeof(float) || c_values.strides[0] != sizeof(float))
+        return false;
+    if (m == 0 || n == 0)
+        return true;
+
+    const float* a = a_values.data + a_start;
+    const float* b = b_values.data + b_start;
+    float* c = c_values.data + c_start;
+    for (int i = 0; i < m; ++i) {
+        const float* row = a + (transpose_a ? i : i * p);
+        const int stride = transpose_a ? m : 1;
+        int j = 0;
+        // A packet of independent columns shares each coefficient. Every
+        // accumulator visits k in the same order as the scalar GEMM.
+        for (; j + 8 <= n; j += 8) {
+            float sum[8] = {};
+            for (int k = 0; k < p; ++k) {
+                const float value = row[k * stride];
+                for (int lane = 0; lane < 8; ++lane)
+                    sum[lane] = wp::add(sum[lane], wp::mul(value, b[k * n + j + lane]));
+            }
+            for (int lane = 0; lane < 8; ++lane)
+                c[i * n + j + lane] = sum[lane];
+        }
+        for (; j < n; ++j) {
+            float sum = 0.0f;
+            for (int k = 0; k < p; ++k)
+                sum = wp::add(sum, wp::mul(row[k * stride], b[k * n + j]));
+            c[i * n + j] = sum;
+        }
+    }
+    return true;
+    """
+)
+def _cpu_gemm_packets(
+    m: int,
+    n: int,
+    p: int,
+    transpose_a: bool,
+    transpose_b: bool,
+    a_start: int,
+    b_start: int,
+    c_start: int,
+    a_values: wp.array[float],
+    b_values: wp.array[float],
+    c_values: wp.array[float],
+) -> bool: ...
+
+
+@wp.kernel(enable_backward=False)
+def eval_dense_gemm_cpu(
+    ms: wp.array[int],
+    ns: wp.array[int],
+    ps: wp.array[int],
+    transpose_A: bool,
+    transpose_B: bool,
+    starts_A: wp.array[int],
+    starts_B: wp.array[int],
+    starts_C: wp.array[int],
+    A: wp.array[float],
+    B: wp.array[float],
+    C: wp.array[float],
+):
+    """Compute the CPU forward product, including strided operands and partial packets."""
+    batch = wp.tid()
+    m, n, p = ms[batch], ns[batch], ps[batch]
+    a, b, c = starts_A[batch], starts_B[batch], starts_C[batch]
+    if not _cpu_gemm_packets(m, n, p, transpose_A, transpose_B, a, b, c, A, B, C):
+        dense_gemm(m, n, p, transpose_A, transpose_B, a, b, c, A, B, C)
+
+
+@wp.kernel
+def eval_dense_gemm_parallel(
+    m: wp.array[int],
+    n: wp.array[int],
+    p: wp.array[int],
+    transpose_A: bool,
+    transpose_B: bool,
+    A_start: wp.array[int],
+    B_start: wp.array[int],
+    C_start: wp.array[int],
+    A: wp.array[float],
+    B: wp.array[float],
+    C: wp.array[float],
+):
+    # Each lane owns independent outputs. Each dot product retains its serial accumulation order.
+    batch, lane = wp.tid()
+    rows, cols, inner = m[batch], n[batch], p[batch]
+    for entry in range(lane, rows * cols, _DENSE_GEMM_LANES):
+        C[C_start[batch] + entry] = _dense_gemm_dot(
+            entry // cols,
+            entry % cols,
+            rows,
+            cols,
+            inner,
+            transpose_A,
+            transpose_B,
+            A_start[batch],
+            B_start[batch],
+            A,
+            B,
+        )
 
 
 @wp.func
@@ -2476,6 +2627,8 @@ def eval_fk_with_velocity_conversion(
     state: State,
     mask: wp.array[bool] | None = None,
     indices: wp.array[int] | None = None,
+    *,
+    launch=wp.launch,
 ):
     """
     Evaluates Featherstone FK from internal free-joint speeds and writes public body twists.
@@ -2503,7 +2656,7 @@ def eval_fk_with_velocity_conversion(
     else:
         num_articulations = model.articulation_count
 
-    wp.launch(
+    launch(
         kernel=eval_articulation_fk_with_velocity_conversion,
         dim=num_articulations,
         inputs=[

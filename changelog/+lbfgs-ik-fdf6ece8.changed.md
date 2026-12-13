@@ -1,0 +1,1 @@
+Reduce CUDA stream synchronization in LM and L-BFGS inverse kinematics. L-BFGS also uses Warp tile operations and reuses analytic residuals for built-in objectives. Custom objectives keep their evaluation order. No migration is required.

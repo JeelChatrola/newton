@@ -284,7 +284,7 @@ class SteelContactTorsionPreparation:
 
     Uses the synthetic contact tables of the Steel torsion tests; the solver's row buffers are restored
     before every sample, outside the timed region, and must match an eager preparation afterwards. Without
-    patches one thread groups each world's contacts in a quadratic scan, so the contact counts stop at 1024.
+    patches the pairwise compatibility checks can take quadratic work, so the contact counts stop at 1024.
     """
 
     params = [[64, 1024], [True, False]]

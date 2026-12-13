@@ -112,30 +112,6 @@ def _repair_tile_inverse_kernel(
         _floored_cholesky_inverse(a, n, H, L, inv_block)
 
 
-@wp.kernel(enable_backward=False)
-def _pad_mass_matrix_kernel(art_dof_count: wp.array[wp.int32], H: wp.array3d[float], H_pad: wp.array3d[float]):
-    """Copy ``H`` into a tile-sized block with identity padding so the tile stays SPD."""
-    a, i, j = wp.tid()
-    n = art_dof_count[a]
-    v = float(0.0)
-    if i < n and j < n:
-        v = H[a, i, j]
-    elif i == j:
-        v = 1.0
-    H_pad[a, i, j] = v
-
-
-@wp.kernel(enable_backward=False)
-def _copy_inverse_kernel(art_dof_count: wp.array[wp.int32], inv_pad: wp.array3d[float], inv_block: wp.array3d[float]):
-    """Copy the tile inverse into the blocks, zero beyond each articulation's DOF count."""
-    a, i, j = wp.tid()
-    n = art_dof_count[a]
-    v = float(0.0)
-    if i < n and j < n:
-        v = inv_pad[a, i, j]
-    inv_block[a, i, j] = v
-
-
 _tile_inverse_cache: dict[int, wp.Kernel] = {}
 
 _TILE_MIN_DOFS = 6
@@ -154,20 +130,33 @@ def _build_tile_inverse_kernel(tile: int) -> wp.Kernel:
     if cached is not None:
         return cached
 
+    @wp.func
+    def pad_entry(value: float, index: int, n: int, diagonal: float) -> float:
+        i = index // tile
+        j = index % tile
+        if i < n and j < n:
+            return value
+        return wp.where(i == j, diagonal, 0.0)
+
     @wp.kernel(enable_backward=False, module="unique", module_options={"block_dim": _TILE_BLOCK_DIM})
     def tile_inverse(
-        H_pad: wp.array3d[float],
+        H: wp.array3d[float],
+        art_dof_count: wp.array[wp.int32],
         eye: wp.array2d[float],
         L_out: wp.array3d[float],
         inv_block: wp.array3d[float],
     ):
         a = wp.tid()
-        L = wp.tile_load(H_pad[a], shape=(tile, tile))
+        n = art_dof_count[a]
+        # Pad inactive DOFs with identity for Cholesky, then clear them on output.
+        # Tile loads and stores already check the array bounds at the maximum DOF count.
+        indices = wp.tile_reshape(wp.tile_arange(wp.static(tile * tile), dtype=wp.int32), shape=(tile, tile))
+        L = wp.tile_map(pad_entry, wp.tile_load(H[a], shape=(tile, tile)), indices, n, 1.0)
         wp.tile_cholesky_inplace(L)
         wp.tile_store(L_out[a], L)
         X = wp.tile_load(eye, shape=(tile, tile))
         wp.tile_cholesky_solve_inplace(L, X)
-        wp.tile_store(inv_block[a], X)
+        wp.tile_store(inv_block[a], wp.tile_map(pad_entry, X, indices, n, 0.0))
 
     _tile_inverse_cache[tile] = tile_inverse
     return tile_inverse
@@ -347,6 +336,7 @@ class JointSpaceResponse:
         if model._fk_articulation_level_start is None:
             self._J = wp.zeros((art_count, model.max_joints_per_articulation * 6, max_dofs), dtype=float, device=device)
         self._inv_block = wp.zeros_like(self._H)
+        self._L = wp.zeros_like(self._H)
 
         # Tile path: one thread block per articulation inverts its block.
         self._tile = None
@@ -354,12 +344,7 @@ class JointSpaceResponse:
         if wp.get_device(device).is_cuda and _TILE_MIN_DOFS <= max_dofs and tile <= _TILE_MAX_DOFS:
             self._tile = tile
             self._eye = wp.array(np.eye(tile, dtype=np.float32), dtype=float, device=device)
-            self._H_pad = wp.zeros((art_count, tile, tile), dtype=float, device=device)
-            self._L_pad = wp.zeros_like(self._H_pad)
-            self._inv_pad = wp.zeros_like(self._H_pad)
             self._tile_kernel = _build_tile_inverse_kernel(tile)
-        else:
-            self._L = wp.zeros_like(self._H)
 
         # Scratch so refresh() never writes to the caller's state.
         self._fk_state = model.state()
@@ -553,33 +538,19 @@ class JointSpaceResponse:
     def _invert_blocks(self) -> None:
         """Invert the per-articulation blocks of ``self._H`` into :attr:`inverse_blocks`."""
         if self._tile is not None:
-            wp.launch(
-                _pad_mass_matrix_kernel,
-                dim=self._H_pad.shape,
-                inputs=[self._art_dof_count, self._H],
-                outputs=[self._H_pad],
-                device=self.model.device,
-            )
             wp.launch_tiled(
                 self._tile_kernel,
                 dim=[self.model.articulation_count],
-                inputs=[self._H_pad, self._eye],
-                outputs=[self._L_pad, self._inv_pad],
+                inputs=[self._H, self._art_dof_count, self._eye],
+                outputs=[self._L, self._inv_block],
                 block_dim=_TILE_BLOCK_DIM,
                 device=self.model.device,
             )
             wp.launch(
                 _repair_tile_inverse_kernel,
                 dim=self.model.articulation_count,
-                inputs=[self._H_pad, self._art_dof_count],
-                outputs=[self._L_pad, self._inv_pad],
-                device=self.model.device,
-            )
-            wp.launch(
-                _copy_inverse_kernel,
-                dim=self._inv_block.shape,
-                inputs=[self._art_dof_count, self._inv_pad],
-                outputs=[self._inv_block],
+                inputs=[self._H, self._art_dof_count],
+                outputs=[self._L, self._inv_block],
                 device=self.model.device,
             )
             return

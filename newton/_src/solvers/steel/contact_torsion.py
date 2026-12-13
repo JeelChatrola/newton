@@ -136,17 +136,44 @@ def _dot3(a, b):
     Admission and grouping thresholds must use the same operation order as
     device preparation. NumPy dot can choose different reductions by platform.
     """
-    x = float(np.float32(a[0] * b[0]))
-    y = float(np.float32(a[1] * b[1]))
-    z = float(np.float32(a[2] * b[2]))
-    return np.float32((x + y) + z)
+    products = np.float32(a * b).astype(np.float64)
+    return np.float32((products[..., 0] + products[..., 1]) + products[..., 2])
 
 
 def _transform_point(pose, point):
     """Transform a body-frame witness using scalar-last quaternion storage."""
-    q = pose[3:]
-    cross = 2.0 * np.cross(q[:3], point)
-    return point + q[3] * cross + np.cross(q[:3], cross) + pose[:3]
+    x, y, z, w = pose[3:]
+
+    def cross(v):
+        return np.array([y * v[2] - z * v[1], z * v[0] - x * v[2], x * v[1] - y * v[0]])
+
+    t = 2.0 * cross(point)
+    return point + w * t + cross(t) + pose[:3]
+
+
+def _cluster_points(witnesses):
+    """Assign each point to the first cluster compatible with all its earlier members."""
+    if len(witnesses) == 1:
+        return [witnesses]
+    normals = np.asarray([w.normal for w in witnesses])
+    points = np.asarray([w.point for w in witnesses])
+    labels = np.zeros(len(witnesses), dtype=np.intp)
+    clusters = [[witnesses[0]]]
+    for i in range(1, len(witnesses)):
+        witness = witnesses[i]
+        compatible = (_dot3(witness.normal, normals[:i]) >= _NORMAL_COSINE) & (
+            np.abs(_dot3(witness.normal, witness.point - points[:i])) <= _TOUCH_TOLERANCE
+        )
+        # An incompatible member rules out its entire cluster. The final slot
+        # opens a new cluster when none of the earlier ones can accept it.
+        allowed = np.ones(len(clusters) + 1, dtype=bool)
+        allowed[labels[:i][~compatible]] = False
+        index = int(allowed.argmax())
+        if index == len(clusters):
+            clusters.append([])
+        clusters[index].append(witness)
+        labels[i] = index
+    return clusters
 
 
 def _contact_groups(solver, state, contacts):
@@ -244,22 +271,10 @@ def _contact_groups(solver, state, contacts):
         if admitted > _MAX_GROUP_CONTACTS:
             raise RuntimeError("Contact torsion host grouping capacity exceeded; refusing dropped work")
         witness = _Witness(world, slot, a, b, ba, bb, normals[c], (pa + pb) * 0.5, gap, anchor)
-        if patches:
-            groups.setdefault(region, []).append(witness)
-            continue
-        clusters = groups.setdefault((world, a, b, ba, bb), [])
-        for cluster in clusters:
-            if all(
-                _dot3(witness.normal, other.normal) >= _NORMAL_COSINE
-                and abs(_dot3(witness.normal, witness.point - other.point)) <= _TOUCH_TOLERANCE
-                for other in cluster
-            ):
-                cluster.append(witness)
-                break
-        else:
-            clusters.append([witness])
+        key = region if patches else (world, a, b, ba, bb)
+        groups.setdefault(key, []).append(witness)
     if not patches:
-        return [cluster for clusters in groups.values() for cluster in clusters]
+        return [cluster for pair in groups.values() for cluster in _cluster_points(pair)]
     regions = [group for region, group in groups.items() if region not in rejected]
     for group in regions:
         # The pooled load walks the normal-parent ring; the budget is only exact

@@ -12,11 +12,13 @@ from typing import Any, ClassVar
 import numpy as np
 import warp as wp
 
+from ...core.launch import LaunchCache
 from ..enums import JointType
 from ..model import Model
 from .ik_common import (
     IKJacobianType,
     _initialize_body_q,
+    _residual_cost,
     _validate_articulation_tree,
     compute_costs,
     eval_fk_batched,
@@ -45,24 +47,11 @@ class BatchCtx:
 
 
 @wp.kernel
-def _accept_reject(
-    cost_curr: wp.array[wp.float32],
-    cost_prop: wp.array[wp.float32],
-    pred_red: wp.array[wp.float32],
-    rho_min: float,
-    accept: wp.array[wp.int32],
-):
-    row = wp.tid()
-    rho = (cost_curr[row] - cost_prop[row]) / (pred_red[row] + 1.0e-8)
-    accept[row] = wp.int32(1) if rho >= rho_min else wp.int32(0)
-
-
-@wp.kernel
 def _update_lm_state(
     joint_q_proposed: wp.array2d[wp.float32],
     residuals_proposed: wp.array2d[wp.float32],
-    costs_proposed: wp.array[wp.float32],
-    accept_flags: wp.array[wp.int32],
+    pred_reduction: wp.array[wp.float32],
+    rho_min: float,
     n_coords: int,
     num_residuals: int,
     lambda_factor: float,
@@ -71,16 +60,22 @@ def _update_lm_state(
     joint_q_current: wp.array2d[wp.float32],
     residuals_current: wp.array2d[wp.float32],
     costs: wp.array[wp.float32],
+    costs_proposed: wp.array[wp.float32],
+    accept_flags: wp.array[wp.int32],
     lambda_values: wp.array[wp.float32],
 ):
     row = wp.tid()
-
-    if accept_flags[row] == 1:
+    proposed_cost = _residual_cost(residuals_proposed, row, num_residuals)
+    costs_proposed[row] = proposed_cost
+    rho = (costs[row] - proposed_cost) / (pred_reduction[row] + 1.0e-8)
+    accepted = rho >= rho_min
+    accept_flags[row] = wp.int32(1) if accepted else wp.int32(0)
+    if accepted:
         for i in range(n_coords):
             joint_q_current[row, i] = joint_q_proposed[row, i]
         for i in range(num_residuals):
             residuals_current[row, i] = residuals_proposed[row, i]
-        costs[row] = costs_proposed[row]
+        costs[row] = proposed_cost
         lambda_values[row] = lambda_values[row] / lambda_factor
     else:
         new_lambda = lambda_values[row] * lambda_factor
@@ -214,6 +209,7 @@ class IKOptimizerLM:
         self.model = model
         self.device = model.device
         self.n_batch = n_batch
+        self._launch = LaunchCache()
         self.n_coords = model.joint_coord_count
         self.n_dofs = model.joint_dof_count
         self.n_residuals = sum(o.residual_dim() for o in objectives)
@@ -276,18 +272,20 @@ class IKOptimizerLM:
 
     def _parallel_for_objectives(self, fn: Callable[..., None], *extra: Any) -> None:
         """Run <fn(obj, offset, *extra)> across objectives on parallel CUDA streams."""
-        if self.device.is_cuda:
+        last = len(self.objectives) - 1
+        if self.device.is_cuda and last >= 0:
             main = wp.get_stream(self.device)
-            init_evt = main.record_event()
-            for obj, offset, obj_stream, sync_event in zip(
-                self.objectives, self.residual_offsets, self.objective_streams, self.sync_events, strict=False
-            ):
-                obj_stream.wait_event(init_evt)
-                with wp.ScopedStream(obj_stream):
-                    fn(obj, offset, *extra)
-                obj_stream.record_event(sync_event)
-            for sync_event in self.sync_events:
-                main.wait_event(sync_event)
+            # ScopedStream waits on the main stream at entry. Leave the last
+            # objective on the main stream and join the others after it.
+            for i in range(last):
+                stream = self.objective_streams[i]
+                with wp.ScopedStream(stream):
+                    fn(self.objectives[i], self.residual_offsets[i], *extra)
+                stream.record_event(self.sync_events[i])
+            with wp.ScopedDevice(self.device):
+                fn(self.objectives[last], self.residual_offsets[last], *extra)
+            for event in self.sync_events[:last]:
+                main.wait_event(event)
         else:
             for obj, offset in zip(self.objectives, self.residual_offsets, strict=False):
                 fn(obj, offset, *extra)
@@ -588,7 +586,7 @@ class IKOptimizerLM:
     ) -> None:
         n_joints = self.model.joint_count
         batch = body_q.shape[0]
-        wp.launch(
+        self._launch(
             self._compute_motion_subspace_2d,
             dim=[batch, n_joints],
             inputs=[
@@ -619,7 +617,7 @@ class IKOptimizerLM:
     ) -> None:
         batch = joint_q.shape[0]
 
-        wp.launch(
+        self._launch(
             self._integrate_dq_dof,
             dim=[batch, self.model.joint_count],
             inputs=[
@@ -642,7 +640,6 @@ class IKOptimizerLM:
             ],
             device=self.device,
         )
-        joint_qd_out.zero_()
 
     def _step(
         self,
@@ -660,21 +657,21 @@ class IKOptimizerLM:
             else:
                 self._residuals_analytic(ctx_curr)
 
-        wp.launch(
-            compute_costs,
-            dim=self.n_batch,
-            inputs=[ctx_curr.residuals, self.n_residuals],
-            outputs=[self.costs],
-            device=self.device,
-        )
+        # Analytic iterations retain both the accepted residuals and their cost.
+        # Autodiff reevaluates the current residuals while recording its Jacobian.
+        if iteration == 0 or self.jacobian_mode != IKJacobianType.ANALYTIC:
+            wp.launch(
+                compute_costs,
+                dim=self.n_batch,
+                inputs=[ctx_curr.residuals, self.n_residuals],
+                outputs=[self.costs],
+                device=self.device,
+            )
 
         self._jacobian_at(ctx_curr)
 
-        residuals_flat = ctx_curr.residuals.flatten()
-        residuals_3d_flat = self.residuals_3d.flatten()
-        wp.copy(residuals_3d_flat, residuals_flat)
+        wp.copy(self.residuals_3d, ctx_curr.residuals)
 
-        self.dq_dof.zero_()
         self._solve_tiled(
             ctx_curr.jacobian_out, self.residuals_3d, self.lambda_values, self.dq_dof, self.pred_reduction
         )
@@ -693,37 +690,21 @@ class IKOptimizerLM:
         else:
             self._residuals_analytic(ctx_prop)
 
-        wp.launch(
-            compute_costs,
-            dim=self.n_batch,
-            inputs=[self.residuals_proposed, self.n_residuals],
-            outputs=[self.costs_proposed],
-            device=self.device,
-        )
-
-        wp.launch(
-            _accept_reject,
-            dim=self.n_batch,
-            inputs=[self.costs, self.costs_proposed, self.pred_reduction, self.rho_min],
-            outputs=[self.accept_flags],
-            device=self.device,
-        )
-
-        wp.launch(
+        self._launch(
             _update_lm_state,
             dim=self.n_batch,
             inputs=[
                 self.joint_q_proposed,
                 self.residuals_proposed,
-                self.costs_proposed,
-                self.accept_flags,
+                self.pred_reduction,
+                self.rho_min,
                 self.n_coords,
                 self.n_residuals,
                 self.lambda_factor,
                 self.lambda_min,
                 self.lambda_max,
             ],
-            outputs=[joint_q, self.residuals, self.costs, self.lambda_values],
+            outputs=[joint_q, self.residuals, self.costs, self.costs_proposed, self.accept_flags, self.lambda_values],
             device=self.device,
         )
 
@@ -778,31 +759,27 @@ class IKOptimizerLM:
 
             RES = _Specialized.TILE_N_RESIDUALS
             DOF = _Specialized.TILE_N_DOFS
-            J = wp.tile_load(jacobians[row], shape=(RES, DOF))
-            r = wp.tile_load(residuals[row], shape=(RES, 1))
+            # Each tile spans one complete row of the solver's fixed-size buffers.
+            J = wp.tile_load(jacobians[row], shape=(RES, DOF), bounds_check=False)
+            r = wp.tile_load(residuals[row], shape=(RES, 1), bounds_check=False)
             lam = lambda_values[row]
 
             Jt = wp.tile_transpose(J)
-            JtJ = wp.tile_zeros(shape=(DOF, DOF), dtype=wp.float32)
-            wp.tile_matmul(Jt, J, JtJ)
+            JtJ = wp.tile_matmul(Jt, J)
 
-            diag = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-            for i in range(DOF):
-                diag[i] = lam
+            diag = wp.tile_full(shape=(DOF,), value=lam)
             A = wp.tile_diag_add(JtJ, diag)
-            g = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-            tmp2d = wp.tile_zeros(shape=(DOF, 1), dtype=wp.float32)
-            wp.tile_matmul(Jt, r, tmp2d)
-            for i in range(DOF):
-                g[i] = tmp2d[i, 0]
+            g = wp.tile_reshape(wp.tile_matmul(Jt, r), shape=(DOF,))
 
-            rhs = wp.tile_map(wp.neg, g)
-            L = wp.tile_cholesky(A)
-            delta = wp.tile_cholesky_solve(L, rhs)
-            wp.tile_store(dq_dof[row], delta)
-            lambda_delta = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-            for i in range(DOF):
-                lambda_delta[i] = lam * delta[i]
+            delta = wp.tile_map(wp.neg, g)
+            wp.tile_cholesky_inplace(A)
+            wp.tile_cholesky_solve_inplace(A, delta)
+            wp.tile_store(dq_dof[row], delta, bounds_check=False)
+
+            # Keep this product separately rounded. Fusing it with the
+            # subtraction can change the predicted reduction on CUDA.
+            lambda_delta = wp.tile_empty(shape=(DOF,), dtype=wp.float32, storage="shared")
+            wp.tile_assign(lambda_delta, wp.tile_map(wp.mul, delta, lam))
 
             diff = wp.tile_map(wp.sub, lambda_delta, g)
             prod = wp.tile_map(wp.mul, delta, diff)
@@ -836,23 +813,14 @@ class IKOptimizerLM:
             body_com: wp.array[wp.vec3],  # (n_bodies)
             # per-row
             joint_q_curr: wp.array2d[wp.float32],  # (n_batch, n_coords)
-            joint_qd_curr: wp.array2d[wp.float32],  # (n_batch, n_dofs)  (typically all-zero)
-            dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs)  ← update direction (q̇)
+            joint_qd_curr: wp.array2d[wp.float32],  # (n_batch, n_dofs), IK velocity update
+            dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs), acceleration scratch
             dt: float,  # step scale (usually 1.0)
             # outputs
             joint_q_out: wp.array2d[wp.float32],  # (n_batch, n_coords)
             joint_qd_out: wp.array2d[wp.float32],  # (n_batch, n_dofs)
         ):
-            """
-            Integrate the candidate update ``dq_dof`` (interpreted as a
-            joint-space velocity times ``dt``) into a new configuration.
-
-            q_out  = integrate(q_curr, dq_dof)
-
-            One thread handles one joint of one batch row. All joint types
-            supported by ``jcalc_integrate`` (revolute, prismatic, ball,
-            free, D6, ...) work out of the box.
-            """
+            """Integrate one joint of the IK velocity update and restore zero velocity."""
             row, joint_idx = wp.tid()
 
             # Static joint metadata
@@ -866,15 +834,13 @@ class IKOptimizerLM:
 
             # Views into the current batch row
             q_row = joint_q_curr[row]
-            qd_row = joint_qd_curr[row]  # typically zero
-            delta_row = dq_dof[row]  # update vector
+            qd_row = joint_qd_curr[row]
+            qdd_row = dq_dof[row]
 
             q_out_row = joint_q_out[row]
             qd_out_row = joint_qd_out[row]
 
-            # Treat `delta_row` as acceleration with dt=1:
-            #   qd_new = 0 + delta           (qd ← delta)
-            #   q_new  = q + qd_new * dt     (q ← q + delta)
+            # The caller passes the update as velocity and zero acceleration.
             jcalc_integrate(
                 parent,
                 joint_X_c[joint_idx],
@@ -882,7 +848,7 @@ class IKOptimizerLM:
                 t,
                 q_row,
                 qd_row,
-                delta_row,  # passed as joint_qdd
+                qdd_row,
                 coord_start,
                 dof_start,
                 lin_axes,
@@ -891,6 +857,11 @@ class IKOptimizerLM:
                 q_out_row,
                 qd_out_row,
             )
+
+            # Each thread owns its joint's velocity slice. Restore the zero
+            # scratch here to avoid a separate clear after every integration.
+            for dof in range(dof_start, joint_qd_start[joint_idx + 1]):
+                qd_out_row[dof] = 0.0
 
         @wp.kernel(module="unique")
         def _compute_motion_subspace_2d(
@@ -985,7 +956,7 @@ class IKOptimizerLM:
             X_rel = joint_X_p[local_joint_idx] * X_j * wp.transform_inverse(joint_X_c[local_joint_idx])
             X_local_out[row, local_joint_idx] = X_rel
 
-        def _fk_two_pass(model, joint_q, body_q, X_local, n_batch):
+        def _fk_two_pass(self, model, joint_q, body_q, X_local, n_batch):
             """Compute forward kinematics using two-pass algorithm.
 
             Args:
@@ -995,7 +966,7 @@ class IKOptimizerLM:
                 X_local: 2D array [n_batch, joint_count] (workspace)
                 n_batch: Number of rows to process
             """
-            wp.launch(
+            self._launch(
                 _fk_local,
                 dim=[n_batch, model.joint_count],
                 inputs=[
@@ -1012,10 +983,10 @@ class IKOptimizerLM:
                 outputs=[
                     X_local,
                 ],
-                device=model.device,
+                device=self.device,
             )
 
-            wp.launch(
+            self._launch(
                 fk_accum,
                 dim=[n_batch, model.joint_count],
                 inputs=[
@@ -1028,7 +999,7 @@ class IKOptimizerLM:
                 outputs=[
                     body_q,
                 ],
-                device=model.device,
+                device=self.device,
             )
 
         class _Specialized(IKOptimizerLM):
@@ -1044,10 +1015,12 @@ class IKOptimizerLM:
                 dq: wp.array2d[wp.float32],
                 pred: wp.array[wp.float32],
             ) -> None:
-                wp.launch_tiled(
+                self._launch(
                     _lm_solve_tiled,
                     dim=[self.n_batch],
                     inputs=[jac, res, lam, dq, pred],
+                    outputs=[],
+                    tiled=True,
                     block_dim=self.TILE_THREADS,
                     device=self.device,
                 )
@@ -1055,5 +1028,5 @@ class IKOptimizerLM:
         _Specialized.__name__ = f"IK_{C}x{R}"
         _Specialized._integrate_dq_dof = staticmethod(_integrate_dq_dof)
         _Specialized._compute_motion_subspace_2d = staticmethod(_compute_motion_subspace_2d)
-        _Specialized._fk_two_pass = staticmethod(_fk_two_pass)
+        _Specialized._fk_two_pass = _fk_two_pass
         return _Specialized

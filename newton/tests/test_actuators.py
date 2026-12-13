@@ -5539,6 +5539,17 @@ class TestJointSpaceResponse(unittest.TestCase):
         expected = np.eye(n) / np.finfo(np.float32).eps
         np.testing.assert_allclose(response.inverse_blocks.numpy()[0, :n, :n], expected, rtol=1e-5)
 
+        # A shorter articulation must ignore stale entries outside its active block.
+        counts = response._art_dof_count.numpy().copy()
+        counts[1] = n - 1
+        response._art_dof_count.assign(counts)
+        H[1, :, -1] = H[1, -1, :] = np.nan
+        response._H.assign(H)
+        response._invert_blocks()
+        expected = np.zeros((n, n))
+        expected[:-1, :-1] = np.linalg.inv(H[1, :-1, :-1].astype(np.float64))
+        np.testing.assert_allclose(response.inverse_blocks.numpy()[1], expected, rtol=1e-3, atol=1e-3)
+
     def test_inverse_blocks_match_dense_inverse(self):
         """refresh() fills the full per-articulation inverse mass block.
 

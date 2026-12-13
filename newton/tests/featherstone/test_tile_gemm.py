@@ -7,6 +7,7 @@ import numpy as np
 import warp as wp
 
 import newton
+from newton._src.solvers.featherstone import kernels
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 
@@ -84,7 +85,94 @@ def test_tile_gemm_mixed_articulation_sizes(test, device):
 
 
 class TestFeatherstoneTileGemm(unittest.TestCase):
-    pass
+    def test_cpu_inertia_products(self):
+        """Keep per-articulation offsets, partial packets and strided workspaces intact."""
+        rng = np.random.default_rng(316)
+        widths = [3, 8, 11]
+        heights = [2, 4, 5]
+        inner = [7, 2, 6]
+
+        def storage(sizes, strided):
+            offsets = np.cumsum([3, *(size + 2 for size in sizes[:-1])], dtype=np.int32)
+            size = int(offsets[-1] + sizes[-1] + 2)
+            data = wp.array(rng.normal(size=size * (2 if strided else 1)), dtype=float)
+            return data, data[::2] if strided else data, wp.array(offsets, dtype=int)
+
+        with wp.ScopedDevice("cpu"):
+            dims = [wp.array(x, dtype=int) for x in (heights, widths, inner)]
+            for strided in (False, True):
+                _, a, offsets_a = storage([m * k for m, k in zip(heights, inner, strict=True)], strided)
+                _, b, offsets_b = storage([n * k for n, k in zip(widths, inner, strict=True)], strided)
+                for transpose_a in (False, True):
+                    base, reference, offsets_c = storage([m * n for m, n in zip(heights, widths, strict=True)], strided)
+                    candidate = wp.clone(base)
+                    actual = candidate[::2] if strided else candidate
+                    inputs = [*dims, transpose_a, False, offsets_a, offsets_b, offsets_c, a, b]
+                    wp.launch(kernels.eval_dense_gemm_batched, len(widths), inputs=inputs, outputs=[reference])
+                    wp.launch(kernels.eval_dense_gemm_cpu, len(widths), inputs=inputs, outputs=[actual])
+                    np.testing.assert_array_equal(base.numpy().view(np.uint32), candidate.numpy().view(np.uint32))
+
+
+def test_parallel_inertia_products(test, device):
+    """Each articulation must keep its own packed matrix offsets and dot-product order."""
+    model = _build_model(device)
+    control = model.control()
+
+    def advance(parallel):
+        solver = newton.solvers.SolverFeatherstone(model)
+        test.assertTrue(solver._parallel_gemm)
+        solver._parallel_gemm = parallel
+        a, b = model.state(requires_grad=False), model.state(requires_grad=False)
+        for _ in range(4):
+            solver.step(a, b, control, None, 1.0e-3)
+            a, b = b, a
+        return [matrix.numpy() for matrix in (solver.P, solver.H, a.body_q, a.body_qd)]
+
+    for actual, expected in zip(advance(True), advance(False), strict=True):
+        np.testing.assert_array_equal(actual, expected)
+
+
+def test_tiled_inertia_assembly(test, device):
+    """Preserve packed matrix bits and live dynamics with parallel tiled assembly."""
+    model = _build_model(device)
+    reference = newton.solvers.SolverFeatherstone(model, use_tile_gemm=True)
+    reference._parallel_gemm = False  # Keep the same tiled product and solve after the legacy assembly.
+    solver = newton.solvers.SolverFeatherstone(model, use_tile_gemm=True)
+    control = model.control()
+    runs = [(s, model.state(requires_grad=False), model.state(requires_grad=False)) for s in (reference, solver)]
+    for step, force in enumerate((0.25, -0.5, 0.75)):
+        control.joint_f.fill_(force)
+        for current, a, b in runs:
+            if step == 1:
+                # Both assemblers leave structurally empty entries alone. Signed zero makes this observable.
+                current.J.fill_(-0.0)
+                current.M.fill_(-0.0)
+            current.step(a, b, control, None, 1.0e-3)
+        for name in ("J", "M"):
+            actual, expected = (getattr(s, name).numpy().view(np.uint32) for s in (solver, reference))
+            np.testing.assert_array_equal(actual, expected, err_msg=name)
+        for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+            expected, actual = (getattr(b, name).numpy() for _, _, b in runs)
+            np.testing.assert_array_equal(actual, expected, err_msg=name)
+        runs = [(s, b, a) for s, a, b in runs]
+    # Parity alone also passes if the tiled forward path silently falls back to legacy assembly.
+    test.assertIn("assemble_inertia_rows", {kernel.key for kernel in solver._step_commands[0]._commands})
+
+
+add_function_test(
+    TestFeatherstoneTileGemm,
+    "test_tiled_inertia_assembly",
+    test_tiled_inertia_assembly,
+    devices=[device for device in get_test_devices() if device.is_cuda],
+)
+
+
+add_function_test(
+    TestFeatherstoneTileGemm,
+    "test_parallel_inertia_products",
+    test_parallel_inertia_products,
+    devices=[device for device in get_test_devices() if device.is_cuda],
+)
 
 
 add_function_test(

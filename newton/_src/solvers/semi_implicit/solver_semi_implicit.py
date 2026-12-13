@@ -6,6 +6,7 @@ import math
 import numpy as np
 import warp as wp
 
+from ...core.launch import LaunchCache
 from ...core.types import override
 from ...sim import Contacts, Control, JointType, Model, State, StateFlags
 from ...sim.joint_mimic import has_supported_joint_mimics
@@ -176,6 +177,27 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
         self._body_f_work, self._particle_f_work = self._allocate_force_work(requires_grad=False)
         self._allocate_particle_qd_force_work()
 
+        self._particle_commands = (LaunchCache(), LaunchCache())
+        self._particle_input_id = None
+        self._particle_command_slot = 0
+
+    def _particle_launch(self, model: Model, state_in: State):
+        device = model.device
+        if (
+            not device.is_cuda
+            or not model.particle_count
+            or state_in.requires_grad
+            or device.runtime.tape is not None
+            or device.is_capturing
+        ):
+            return wp.launch
+        # A pair of states usually alternates. The cache still keys every
+        # launch on its live buffers and scalar values after selecting a slot.
+        if self._particle_input_id != id(state_in):
+            self._particle_input_id = id(state_in)
+            self._particle_command_slot = 1 - self._particle_command_slot
+        return self._particle_commands[self._particle_command_slot]
+
     @override
     def reset(
         self,
@@ -297,15 +319,16 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
 
             # Particle forces see the velocity that integration imposes on kinematic particles this step.
             particle_state = self._particle_force_state(state_in, control, dt)
+            launch = self._particle_launch(model, state_in)
 
             # damped springs
             eval_spring_forces(model, particle_state, particle_f)
 
             # triangle elastic and lift/drag forces
-            eval_triangle_forces(model, particle_state, control, particle_f)
+            eval_triangle_forces(model, particle_state, control, particle_f, launch=launch)
 
             # triangle bending
-            eval_bending_forces(model, particle_state, particle_f)
+            eval_bending_forces(model, particle_state, particle_f, launch=launch)
 
             # tetrahedral FEM
             eval_tetrahedra_forces(model, particle_state, control, particle_f)
@@ -331,11 +354,11 @@ class SolverSemiImplicit(SolverBase, CouplingInterface):
                 search_radius = model.particle_max_radius * 2.0 + model.particle_cohesion
                 with wp.ScopedDevice(model.device):
                     model.particle_grid.build(state_in.particle_q, radius=search_radius)
-            eval_particle_contact_forces(model, particle_state, particle_f)
+            eval_particle_contact_forces(model, particle_state, particle_f, launch=launch)
 
             # triangle/triangle contacts
             if self.enable_tri_contact:
-                eval_triangle_contact_forces(model, particle_state, particle_f)
+                eval_triangle_contact_forces(model, particle_state, particle_f, launch=launch)
 
             # body contacts
             eval_body_contact_forces(

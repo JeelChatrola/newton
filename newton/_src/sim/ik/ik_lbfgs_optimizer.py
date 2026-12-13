@@ -22,7 +22,7 @@ from .ik_common import (
     eval_fk_batched,
     fk_accum,
 )
-from .ik_objectives import IKObjective
+from .ik_objectives import IKObjective, IKObjectiveJointLimit, IKObjectivePosition, IKObjectiveRotation
 
 
 @wp.kernel
@@ -53,17 +53,16 @@ def _generate_candidates_velocity(
     # outputs
     candidate_q: wp.array3d[wp.float32],  # (n_batch, n_steps, n_coords)
     candidate_dq: wp.array3d[wp.float32],  # (n_batch, n_steps, n_dofs)
+    candidate_step: wp.array3d[wp.float32],  # (n_batch, n_steps, n_dofs)
 ):
-    row, step_idx = wp.tid()
-    alpha = line_search_alphas[step_idx]
-
-    n_coords = joint_q.shape[1]
-    for coord in range(n_coords):
-        candidate_q[row, step_idx, coord] = joint_q[row, coord]
-
-    n_dofs = search_direction.shape[1]
-    for dof in range(n_dofs):
-        candidate_dq[row, step_idx, dof] = alpha * search_direction[row, dof]
+    row, step_idx, i = wp.tid()
+    if i < joint_q.shape[1]:
+        candidate_q[row, step_idx, i] = joint_q[row, i]
+    if i < search_direction.shape[1]:
+        step = line_search_alphas[step_idx] * search_direction[row, i]
+        candidate_dq[row, step_idx, i] = step
+        # The gradient pass reuses candidate_dq, so retain the step for selection.
+        candidate_step[row, step_idx, i] = step
 
 
 @wp.kernel
@@ -223,6 +222,11 @@ class IKOptimizerLBFGS:
 
         self.has_analytic_objective = any(o.supports_analytic() for o in objectives)
         self.has_autodiff_objective = any(not o.supports_analytic() for o in objectives)
+        # A custom objective can update state on each residual evaluation.
+        # Only the built-in implementations are known to be safe to reuse.
+        self._reuse_analytic_residuals = all(
+            type(obj) in (IKObjectivePosition, IKObjectiveRotation, IKObjectiveJointLimit) for obj in objectives
+        )
 
         self._alloc_solver_buffers(grad)
         self.problem_idx = problem_idx if problem_idx is not None else self.problem_idx_identity
@@ -605,13 +609,15 @@ class IKOptimizerLBFGS:
             joined = ", ".join(missing)
             raise RuntimeError(f"{label} context missing required buffers: {joined}")
 
-    def _gradient_at(self, ctx: BatchCtx, out_grad: wp.array2d[wp.float32]) -> None:
+    def _gradient_at(self, ctx: BatchCtx, out_grad: wp.array2d[wp.float32], *, residuals_ready: bool = False) -> None:
         mode = self.jacobian_mode
 
         if mode in (IKJacobianType.AUTODIFF, IKJacobianType.MIXED):
             self._grad_autodiff(ctx, out_grad)
 
         if mode == IKJacobianType.ANALYTIC:
+            if not residuals_ready:
+                self._residuals_analytic(ctx)
             self._grad_analytic(ctx, out_grad, accumulate=False)
         elif mode == IKJacobianType.MIXED and self.has_analytic_objective:
             self._grad_analytic(ctx, out_grad, accumulate=True)
@@ -667,9 +673,6 @@ class IKOptimizerLBFGS:
         *,
         accumulate: bool,
     ) -> None:
-        if not accumulate:
-            self._residuals_analytic(ctx)
-
         ctx.jacobian_out.zero_()
 
         self._compute_motion_subspace(
@@ -694,8 +697,6 @@ class IKOptimizerLBFGS:
         target = ctx.gradient_tmp if accumulate else out_grad
         if target is None:
             target = out_grad
-        elif accumulate:
-            target.zero_()
 
         wp.launch_tiled(
             self._compute_gradient_jtr_tiled,
@@ -786,18 +787,20 @@ class IKOptimizerLBFGS:
 
     def _parallel_for_objectives(self, fn: Callable[..., None], *extra: Any) -> None:
         """Run <fn(obj, offset, *extra)> across objectives on parallel CUDA streams."""
-        if self.device.is_cuda:
+        last = len(self.objectives) - 1
+        if self.device.is_cuda and last >= 0:
             main = wp.get_stream(self.device)
-            init_evt = main.record_event()
-            for obj, offset, obj_stream, sync_event in zip(
-                self.objectives, self.residual_offsets, self.objective_streams, self.sync_events, strict=False
-            ):
-                obj_stream.wait_event(init_evt)
-                with wp.ScopedStream(obj_stream):
-                    fn(obj, offset, *extra)
-                obj_stream.record_event(sync_event)
-            for sync_event in self.sync_events:
-                main.wait_event(sync_event)
+            # ScopedStream waits on the main stream at entry. Leave the last
+            # objective on the main stream and join the others after it.
+            for i in range(last):
+                stream = self.objective_streams[i]
+                with wp.ScopedStream(stream):
+                    fn(self.objectives[i], self.residual_offsets[i], *extra)
+                stream.record_event(self.sync_events[i])
+            with wp.ScopedDevice(self.device):
+                fn(self.objectives[last], self.residual_offsets[last], *extra)
+            for event in self.sync_events[:last]:
+                main.wait_event(event)
         else:
             for obj, offset in zip(self.objectives, self.residual_offsets, strict=False):
                 fn(obj, offset, *extra)
@@ -944,14 +947,15 @@ class IKOptimizerLBFGS:
             ],
             device=self.device,
         )
-        joint_qd_out.zero_()
 
     def _step(self, joint_q: wp.array2d[wp.float32], iteration: int = 0) -> None:
         """Execute one L-BFGS iteration."""
         self.compute_costs(joint_q)
 
         ctx = self._ctx_solver(joint_q)
-        self._gradient_at(ctx, self.gradient)
+        # Analytic gradients can reuse the poses and residuals from compute_costs.
+        # Autodiff still records the forward pass on its tape.
+        self._gradient_at(ctx, self.gradient, residuals_ready=self._reuse_analytic_residuals)
 
         if iteration == 0:
             wp.copy(self.gradient_prev, self.gradient)
@@ -974,26 +978,12 @@ class IKOptimizerLBFGS:
 
         self._update_history()
         self._compute_search_direction()
-        self._compute_initial_slope()
-
-        wp.copy(self.gradient_prev, self.gradient)
 
         self._line_search(joint_q)
         self._line_search_select_best(joint_q)
 
-    def _compute_initial_slope(self) -> None:
-        """Compute and store dot(gradient, search_direction) for the current state."""
-        wp.launch_tiled(
-            self._compute_slope_tiled,
-            dim=[self.n_batch],
-            inputs=[self.gradient, self.search_direction],
-            outputs=[self.initial_slope],
-            block_dim=self.TILE_THREADS,
-            device=self.device,
-        )
-
     def _compute_search_direction(self) -> None:
-        """Compute L-BFGS search direction using two-loop recursion."""
+        """Compute the L-BFGS direction and initial line-search slope together."""
         wp.launch_tiled(
             self._compute_search_direction_tiled,
             dim=[self.n_batch],
@@ -1009,6 +999,7 @@ class IKOptimizerLBFGS:
             ],
             outputs=[
                 self.search_direction,
+                self.initial_slope,
             ],
             block_dim=self.TILE_THREADS,
             device=self.device,
@@ -1016,17 +1007,16 @@ class IKOptimizerLBFGS:
 
     def _update_history(self) -> None:
         """Update L-BFGS history with new s_k and y_k pairs."""
-        # if self.device.is_cuda:
         wp.launch_tiled(
             self._update_history_tiled,
             dim=[self.n_batch],
             inputs=[
                 self.last_step_dq,
                 self.gradient,
-                self.gradient_prev,
                 self.history_len,
             ],
             outputs=[
+                self.gradient_prev,
                 self.s_history,
                 self.y_history,
                 self.rho_history,
@@ -1051,14 +1041,11 @@ class IKOptimizerLBFGS:
 
         wp.launch(
             _generate_candidates_velocity,
-            dim=[P, S],
+            dim=[P, S, max(self.n_coords, self.n_dofs)],
             inputs=[joint_q, self.search_direction, self.line_search_alphas],
-            outputs=[self.candidate_q, self.cand_dq_dof],
+            outputs=[self.candidate_q, self.cand_dq_dof, self.cand_step_dq],
             device=self.device,
         )
-
-        if self.cand_step_dq is not None:
-            wp.copy(self.cand_step_dq, self.cand_dq_dof)
 
         cand_ctx = self._ctx_candidates()
 
@@ -1140,23 +1127,8 @@ class IKOptimizerLBFGS:
         """Build a specialized IKOptimizerLBFGS subclass with tiled kernels for given dimensions."""
         C, R, M_HIST, N_LINE_SEARCH, _ARCH = key
 
-        def _compute_slope_template(
-            # inputs
-            gradient: wp.array2d[wp.float32],  # (n_batch, n_dofs)
-            search_direction: wp.array2d[wp.float32],  # (n_batch, n_dofs)
-            # outputs
-            slope_out: wp.array[wp.float32],  # (n_batch,)
-        ):
-            row = wp.tid()
-            DOF = _Specialized.TILE_N_DOFS
-
-            g = wp.tile_load(gradient[row], shape=(DOF,))
-            p = wp.tile_load(search_direction[row], shape=(DOF,))
-
-            slope = wp.tile_sum(wp.tile_map(wp.mul, g, p))
-
-            slope_out[row] = slope[0]
-
+        # All tile extents match the solver's allocated row dimensions, including
+        # each history entry and the full set of line-search candidates.
         def _compute_slope_candidates_template(
             # inputs
             candidate_gradient: wp.array3d[wp.float32],  # (n_batch, n_line_steps, n_dofs)
@@ -1167,8 +1139,8 @@ class IKOptimizerLBFGS:
             row, step_idx = wp.tid()
             DOF = _Specialized.TILE_N_DOFS
 
-            g = wp.tile_load(candidate_gradient[row, step_idx], shape=(DOF,))
-            p = wp.tile_load(search_direction[row], shape=(DOF,))
+            g = wp.tile_load(candidate_gradient[row, step_idx], shape=(DOF,), bounds_check=False)
+            p = wp.tile_load(search_direction[row], shape=(DOF,), bounds_check=False)
 
             slope = wp.tile_sum(wp.tile_map(wp.mul, g, p))
 
@@ -1186,15 +1158,15 @@ class IKOptimizerLBFGS:
             RES = _Specialized.TILE_N_RESIDUALS
             DOF = _Specialized.TILE_N_DOFS
 
-            J = wp.tile_load(jacobian[row], shape=(RES, DOF))
-            r = wp.tile_load(residuals[row], shape=(RES,))
+            J = wp.tile_load(jacobian[row], shape=(RES, DOF), bounds_check=False)
+            r = wp.tile_load(residuals[row], shape=(RES,), bounds_check=False)
 
             Jt = wp.tile_transpose(J)
             r_2d = wp.tile_reshape(r, shape=(RES, 1))
             grad_2d = wp.tile_matmul(Jt, r_2d)
             grad_1d = wp.tile_reshape(grad_2d, shape=(DOF,))
 
-            wp.tile_store(gradient[row], grad_1d)
+            wp.tile_store(gradient[row], grad_1d, bounds_check=False)
 
         def _compute_search_direction_template(
             # inputs
@@ -1208,39 +1180,38 @@ class IKOptimizerLBFGS:
             h0_scale: float,  # scalar
             # outputs
             search_direction: wp.array2d[wp.float32],  # (n_batch, n_dofs)
+            initial_slope: wp.array[wp.float32],  # (n_batch,)
         ):
             row = wp.tid()
             DOF = _Specialized.TILE_N_DOFS
             M_HIST = _Specialized.TILE_HISTORY_LEN
 
-            q = wp.tile_load(gradient[row], shape=(DOF,), storage="shared")
+            g = wp.tile_load(gradient[row], shape=(DOF,), bounds_check=False)
+            q = g
             count = history_count[row]
             start = history_start[row]
 
             # First loop: backward through history
             for i in range(count):
                 idx = (start + count - 1 - i) % M_HIST
-                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,), storage="shared")
+                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,), bounds_check=False)
                 rho_i = rho_history[row, idx]
 
                 s_dot_q = wp.tile_sum(wp.tile_map(wp.mul, s_i, q))
                 alpha_i = rho_i * s_dot_q[0]
                 alpha_history[row, idx] = alpha_i
 
-                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,), storage="shared")
+                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,), bounds_check=False)
+                q = wp.tile_map(wp.sub, q, wp.tile_map(wp.mul, y_i, alpha_i))
 
-                for j in range(DOF):
-                    q[j] = q[j] - alpha_i * y_i[j]
-
-            # Apply initial Hessian approximation in-place
-            for j in range(DOF):
-                q[j] = h0_scale * q[j]
+            # Apply the initial Hessian approximation
+            q = wp.tile_map(wp.mul, q, h0_scale)
 
             # Second loop: forward through history
             for i in range(count):
                 idx = (start + i) % M_HIST
-                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,), storage="shared")
-                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,), storage="shared")
+                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,), bounds_check=False)
+                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,), bounds_check=False)
                 rho_i = rho_history[row, idx]
                 alpha_i = alpha_history[row, idx]
 
@@ -1248,22 +1219,19 @@ class IKOptimizerLBFGS:
                 beta = rho_i * y_dot_q[0]
                 diff = alpha_i - beta
 
-                for j in range(DOF):
-                    q[j] = q[j] + diff * s_i[j]
+                q = wp.tile_map(wp.add, q, wp.tile_map(wp.mul, s_i, diff))
 
-            # Store negative gradient (descent direction)
-            for j in range(DOF):
-                q[j] = -q[j]
-
-            wp.tile_store(search_direction[row], q)
+            direction = wp.tile_map(wp.neg, q)
+            wp.tile_store(search_direction[row], direction, bounds_check=False)
+            initial_slope[row] = wp.tile_sum(wp.tile_map(wp.mul, g, direction))[0]
 
         def _update_history_template(
             # inputs
             last_step: wp.array2d[wp.float32],  # (n_batch, n_dofs)
             gradient: wp.array2d[wp.float32],  # (n_batch, n_dofs)
-            gradient_prev: wp.array2d[wp.float32],  # (n_batch, n_dofs)
             history_len: int,
             # outputs
+            gradient_prev: wp.array2d[wp.float32],  # (n_batch, n_dofs)
             s_history: wp.array3d[wp.float32],
             y_history: wp.array3d[wp.float32],
             rho_history: wp.array2d[wp.float32],
@@ -1273,11 +1241,12 @@ class IKOptimizerLBFGS:
             row = wp.tid()
             DOF = _Specialized.TILE_N_DOFS
 
-            s_k = wp.tile_load(last_step[row], shape=(DOF,))
+            s_k = wp.tile_load(last_step[row], shape=(DOF,), bounds_check=False)
 
-            g_curr = wp.tile_load(gradient[row], shape=(DOF,))
-            g_prev = wp.tile_load(gradient_prev[row], shape=(DOF,))
+            g_curr = wp.tile_load(gradient[row], shape=(DOF,), bounds_check=False)
+            g_prev = wp.tile_load(gradient_prev[row], shape=(DOF,), bounds_check=False)
             y_k = wp.tile_map(wp.sub, g_curr, g_prev)
+            wp.tile_store(gradient_prev[row], g_curr, bounds_check=False)
 
             y_dot_s_tile = wp.tile_sum(wp.tile_map(wp.mul, y_k, s_k))
             y_dot_s = y_dot_s_tile[0]
@@ -1295,8 +1264,8 @@ class IKOptimizerLBFGS:
                 else:
                     history_start[row] = (start + 1) % history_len
 
-                wp.tile_store(s_history[row, write_idx], s_k)
-                wp.tile_store(y_history[row, write_idx], y_k)
+                wp.tile_store(s_history[row, write_idx], s_k, bounds_check=False)
+                wp.tile_store(y_history[row, write_idx], y_k, bounds_check=False)
                 rho_history[row, write_idx] = rho_k
 
         def _select_best_step_template(
@@ -1340,7 +1309,7 @@ class IKOptimizerLBFGS:
 
             # Fallback: If no step satisfies Wolfe, choose the one with the minimum cost.
             if best_idx == -1:
-                costs = wp.tile_load(candidate_costs[row], shape=(N_STEPS,), storage="shared")
+                costs = wp.tile_load(candidate_costs[row], shape=(N_STEPS,), storage="shared", bounds_check=False)
                 argmin_tile = wp.tile_argmin(costs)
                 best_idx = argmin_tile[0]
 
@@ -1353,15 +1322,13 @@ class IKOptimizerLBFGS:
             best_step_idx_out[row] = accept_idx
 
             if accept_idx >= 0:
-                best_step_vec = wp.tile_load(candidate_step[row, accept_idx], shape=(DOF,), storage="shared")
-                wp.tile_store(last_step_out[row], best_step_vec)
+                best_step_vec = wp.tile_load(
+                    candidate_step[row, accept_idx], shape=(DOF,), storage="shared", bounds_check=False
+                )
+                wp.tile_store(last_step_out[row], best_step_vec, bounds_check=False)
             else:
                 zero_vec = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-                wp.tile_store(last_step_out[row], zero_vec)
-
-        _compute_slope_template.__name__ = f"_compute_slope_tiled_{C}"
-        _compute_slope_template.__qualname__ = f"_compute_slope_tiled_{C}"
-        _compute_slope_tiled = wp.kernel(enable_backward=False, module="unique")(_compute_slope_template)
+                wp.tile_store(last_step_out[row], zero_vec, bounds_check=False)
 
         _compute_slope_candidates_template.__name__ = f"_compute_slope_candidates_tiled_{C}_{N_LINE_SEARCH}"
         _compute_slope_candidates_template.__qualname__ = f"_compute_slope_candidates_tiled_{C}_{N_LINE_SEARCH}"
@@ -1410,23 +1377,14 @@ class IKOptimizerLBFGS:
             body_com: wp.array[wp.vec3],  # (n_bodies)
             # per-row
             joint_q_curr: wp.array2d[wp.float32],  # (n_batch, n_coords)
-            joint_qd_curr: wp.array2d[wp.float32],  # (n_batch, n_dofs)  (typically all-zero)
-            dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs)  ← update direction (q̇)
+            joint_qd_curr: wp.array2d[wp.float32],  # (n_batch, n_dofs), IK velocity update
+            dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs), acceleration scratch
             dt: float,  # step scale (usually 1.0)
             # outputs
             joint_q_out: wp.array2d[wp.float32],  # (n_batch, n_coords)
             joint_qd_out: wp.array2d[wp.float32],  # (n_batch, n_dofs)
         ):
-            """
-            Integrate the candidate update ``dq_dof`` (interpreted as a
-            joint-space velocity times ``dt``) into a new configuration.
-
-            q_out  = integrate(q_curr, dq_dof)
-
-            One thread handles one joint of one batch row. All joint types
-            supported by ``jcalc_integrate`` (revolute, prismatic, ball,
-            free, D6, ...) work out of the box.
-            """
+            """Integrate one joint of the IK velocity update and restore zero velocity."""
             row, joint_idx = wp.tid()
 
             # Static joint metadata
@@ -1440,15 +1398,13 @@ class IKOptimizerLBFGS:
 
             # Views into the current batch row
             q_row = joint_q_curr[row]
-            qd_row = joint_qd_curr[row]  # typically zero
-            delta_row = dq_dof[row]  # update vector
+            qd_row = joint_qd_curr[row]
+            qdd_row = dq_dof[row]
 
             q_out_row = joint_q_out[row]
             qd_out_row = joint_qd_out[row]
 
-            # Treat `delta_row` as acceleration with dt=1:
-            #   qd_new = 0 + delta           (qd ← delta)
-            #   q_new  = q + qd_new * dt     (q ← q + delta)
+            # The caller passes the update as velocity and zero acceleration.
             jcalc_integrate(
                 parent,
                 joint_X_c[joint_idx],
@@ -1456,7 +1412,7 @@ class IKOptimizerLBFGS:
                 t,
                 q_row,
                 qd_row,
-                delta_row,  # passed as joint_qdd
+                qdd_row,
                 coord_start,
                 dof_start,
                 lin_axes,
@@ -1465,6 +1421,11 @@ class IKOptimizerLBFGS:
                 q_out_row,
                 qd_out_row,
             )
+
+            # Each thread owns its joint's velocity slice. Restore the zero
+            # scratch here to avoid a separate clear after every integration.
+            for dof in range(dof_start, joint_qd_start[joint_idx + 1]):
+                qd_out_row[dof] = 0.0
 
         @wp.kernel(module="unique")
         def _compute_motion_subspace_2d(
@@ -1614,7 +1575,6 @@ class IKOptimizerLBFGS:
 
         _Specialized.__name__ = f"LBFGS_Wolfe_{C}x{R}x{M_HIST}x{N_LINE_SEARCH}"
         _Specialized._compute_gradient_jtr_tiled = staticmethod(_compute_gradient_jtr_tiled)
-        _Specialized._compute_slope_tiled = staticmethod(_compute_slope_tiled)
         _Specialized._compute_slope_candidates_tiled = staticmethod(_compute_slope_candidates_tiled)
         _Specialized._compute_search_direction_tiled = staticmethod(_compute_search_direction_tiled)
         _Specialized._update_history_tiled = staticmethod(_update_history_tiled)
