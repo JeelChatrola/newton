@@ -8,7 +8,8 @@ import operator
 import re
 import warnings
 import weakref
-from fnmatch import fnmatch
+from fnmatch import translate
+from os.path import normcase
 from types import NoneType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -654,6 +655,12 @@ def find_matching_ids(
     return grouped_ids, global_ids
 
 
+def _match_globs(labels: list[str], patterns: list[str]) -> list[int]:
+    """Match normalized globs in one pass, keeping fnmatch's platform-specific case handling."""
+    match = re.compile("|".join(translate(normcase(pattern)) for pattern in patterns)).match
+    return [idx for idx, label in enumerate(labels) if match(normcase(label))]
+
+
 def match_labels(labels: list[str], pattern: str | list[str] | re.Pattern[str] | list[int]) -> list[int]:
     """Find indices of elements in ``labels`` that match ``pattern``.
 
@@ -673,7 +680,7 @@ def match_labels(labels: list[str], pattern: str | list[str] | re.Pattern[str] |
             strings or all integers.
     """
     if isinstance(pattern, str):
-        return [idx for idx, label in enumerate(labels) if fnmatch(label, pattern)]
+        return _match_globs(labels, [pattern])
 
     if isinstance(pattern, re.Pattern):
         return [idx for idx, label in enumerate(labels) if pattern.fullmatch(label) is not None]
@@ -698,7 +705,7 @@ def match_labels(labels: list[str], pattern: str | list[str] | re.Pattern[str] |
         if not validation_failure:
             return pattern
     elif all(isinstance(item, str) for item in pattern):
-        return [idx for idx, label in enumerate(labels) if any(fnmatch(label, item) for item in pattern)]
+        return _match_globs(labels, pattern)
 
     types = {type(item).__name__ for item in pattern}
     raise TypeError(f"Expected a list of str patterns or a list of int indices, got: {', '.join(sorted(types))}")
