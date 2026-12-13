@@ -1127,6 +1127,8 @@ class IKOptimizerLBFGS:
         """Build a specialized IKOptimizerLBFGS subclass with tiled kernels for given dimensions."""
         C, R, M_HIST, N_LINE_SEARCH, _ARCH = key
 
+        # All tile extents match the solver's allocated row dimensions, including
+        # each history entry and the full set of line-search candidates.
         def _compute_slope_candidates_template(
             # inputs
             candidate_gradient: wp.array3d[wp.float32],  # (n_batch, n_line_steps, n_dofs)
@@ -1137,8 +1139,8 @@ class IKOptimizerLBFGS:
             row, step_idx = wp.tid()
             DOF = _Specialized.TILE_N_DOFS
 
-            g = wp.tile_load(candidate_gradient[row, step_idx], shape=(DOF,))
-            p = wp.tile_load(search_direction[row], shape=(DOF,))
+            g = wp.tile_load(candidate_gradient[row, step_idx], shape=(DOF,), bounds_check=False)
+            p = wp.tile_load(search_direction[row], shape=(DOF,), bounds_check=False)
 
             slope = wp.tile_sum(wp.tile_map(wp.mul, g, p))
 
@@ -1156,15 +1158,15 @@ class IKOptimizerLBFGS:
             RES = _Specialized.TILE_N_RESIDUALS
             DOF = _Specialized.TILE_N_DOFS
 
-            J = wp.tile_load(jacobian[row], shape=(RES, DOF))
-            r = wp.tile_load(residuals[row], shape=(RES,))
+            J = wp.tile_load(jacobian[row], shape=(RES, DOF), bounds_check=False)
+            r = wp.tile_load(residuals[row], shape=(RES,), bounds_check=False)
 
             Jt = wp.tile_transpose(J)
             r_2d = wp.tile_reshape(r, shape=(RES, 1))
             grad_2d = wp.tile_matmul(Jt, r_2d)
             grad_1d = wp.tile_reshape(grad_2d, shape=(DOF,))
 
-            wp.tile_store(gradient[row], grad_1d)
+            wp.tile_store(gradient[row], grad_1d, bounds_check=False)
 
         def _compute_search_direction_template(
             # inputs
@@ -1184,7 +1186,7 @@ class IKOptimizerLBFGS:
             DOF = _Specialized.TILE_N_DOFS
             M_HIST = _Specialized.TILE_HISTORY_LEN
 
-            g = wp.tile_load(gradient[row], shape=(DOF,))
+            g = wp.tile_load(gradient[row], shape=(DOF,), bounds_check=False)
             q = g
             count = history_count[row]
             start = history_start[row]
@@ -1192,14 +1194,14 @@ class IKOptimizerLBFGS:
             # First loop: backward through history
             for i in range(count):
                 idx = (start + count - 1 - i) % M_HIST
-                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,))
+                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,), bounds_check=False)
                 rho_i = rho_history[row, idx]
 
                 s_dot_q = wp.tile_sum(wp.tile_map(wp.mul, s_i, q))
                 alpha_i = rho_i * s_dot_q[0]
                 alpha_history[row, idx] = alpha_i
 
-                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,))
+                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,), bounds_check=False)
                 q = wp.tile_map(wp.sub, q, wp.tile_map(wp.mul, y_i, alpha_i))
 
             # Apply the initial Hessian approximation
@@ -1208,8 +1210,8 @@ class IKOptimizerLBFGS:
             # Second loop: forward through history
             for i in range(count):
                 idx = (start + i) % M_HIST
-                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,))
-                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,))
+                y_i = wp.tile_load(y_history[row, idx], shape=(DOF,), bounds_check=False)
+                s_i = wp.tile_load(s_history[row, idx], shape=(DOF,), bounds_check=False)
                 rho_i = rho_history[row, idx]
                 alpha_i = alpha_history[row, idx]
 
@@ -1220,7 +1222,7 @@ class IKOptimizerLBFGS:
                 q = wp.tile_map(wp.add, q, wp.tile_map(wp.mul, s_i, diff))
 
             direction = wp.tile_map(wp.neg, q)
-            wp.tile_store(search_direction[row], direction)
+            wp.tile_store(search_direction[row], direction, bounds_check=False)
             initial_slope[row] = wp.tile_sum(wp.tile_map(wp.mul, g, direction))[0]
 
         def _update_history_template(
@@ -1239,12 +1241,12 @@ class IKOptimizerLBFGS:
             row = wp.tid()
             DOF = _Specialized.TILE_N_DOFS
 
-            s_k = wp.tile_load(last_step[row], shape=(DOF,))
+            s_k = wp.tile_load(last_step[row], shape=(DOF,), bounds_check=False)
 
-            g_curr = wp.tile_load(gradient[row], shape=(DOF,))
-            g_prev = wp.tile_load(gradient_prev[row], shape=(DOF,))
+            g_curr = wp.tile_load(gradient[row], shape=(DOF,), bounds_check=False)
+            g_prev = wp.tile_load(gradient_prev[row], shape=(DOF,), bounds_check=False)
             y_k = wp.tile_map(wp.sub, g_curr, g_prev)
-            wp.tile_store(gradient_prev[row], g_curr)
+            wp.tile_store(gradient_prev[row], g_curr, bounds_check=False)
 
             y_dot_s_tile = wp.tile_sum(wp.tile_map(wp.mul, y_k, s_k))
             y_dot_s = y_dot_s_tile[0]
@@ -1262,8 +1264,8 @@ class IKOptimizerLBFGS:
                 else:
                     history_start[row] = (start + 1) % history_len
 
-                wp.tile_store(s_history[row, write_idx], s_k)
-                wp.tile_store(y_history[row, write_idx], y_k)
+                wp.tile_store(s_history[row, write_idx], s_k, bounds_check=False)
+                wp.tile_store(y_history[row, write_idx], y_k, bounds_check=False)
                 rho_history[row, write_idx] = rho_k
 
         def _select_best_step_template(
@@ -1307,7 +1309,7 @@ class IKOptimizerLBFGS:
 
             # Fallback: If no step satisfies Wolfe, choose the one with the minimum cost.
             if best_idx == -1:
-                costs = wp.tile_load(candidate_costs[row], shape=(N_STEPS,), storage="shared")
+                costs = wp.tile_load(candidate_costs[row], shape=(N_STEPS,), storage="shared", bounds_check=False)
                 argmin_tile = wp.tile_argmin(costs)
                 best_idx = argmin_tile[0]
 
@@ -1320,11 +1322,13 @@ class IKOptimizerLBFGS:
             best_step_idx_out[row] = accept_idx
 
             if accept_idx >= 0:
-                best_step_vec = wp.tile_load(candidate_step[row, accept_idx], shape=(DOF,), storage="shared")
-                wp.tile_store(last_step_out[row], best_step_vec)
+                best_step_vec = wp.tile_load(
+                    candidate_step[row, accept_idx], shape=(DOF,), storage="shared", bounds_check=False
+                )
+                wp.tile_store(last_step_out[row], best_step_vec, bounds_check=False)
             else:
                 zero_vec = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-                wp.tile_store(last_step_out[row], zero_vec)
+                wp.tile_store(last_step_out[row], zero_vec, bounds_check=False)
 
         _compute_slope_candidates_template.__name__ = f"_compute_slope_candidates_tiled_{C}_{N_LINE_SEARCH}"
         _compute_slope_candidates_template.__qualname__ = f"_compute_slope_candidates_tiled_{C}_{N_LINE_SEARCH}"

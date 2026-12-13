@@ -675,7 +675,6 @@ class IKOptimizerLM:
         residuals_3d_flat = self.residuals_3d.flatten()
         wp.copy(residuals_3d_flat, residuals_flat)
 
-        self.dq_dof.zero_()
         self._solve_tiled(
             ctx_curr.jacobian_out, self.residuals_3d, self.lambda_values, self.dq_dof, self.pred_reduction
         )
@@ -779,8 +778,9 @@ class IKOptimizerLM:
 
             RES = _Specialized.TILE_N_RESIDUALS
             DOF = _Specialized.TILE_N_DOFS
-            J = wp.tile_load(jacobians[row], shape=(RES, DOF))
-            r = wp.tile_load(residuals[row], shape=(RES, 1))
+            # Each tile spans one complete row of the solver's fixed-size buffers.
+            J = wp.tile_load(jacobians[row], shape=(RES, DOF), bounds_check=False)
+            r = wp.tile_load(residuals[row], shape=(RES, 1), bounds_check=False)
             lam = lambda_values[row]
 
             Jt = wp.tile_transpose(J)
@@ -793,7 +793,7 @@ class IKOptimizerLM:
             delta = wp.tile_map(wp.neg, g)
             wp.tile_cholesky_inplace(A)
             wp.tile_cholesky_solve_inplace(A, delta)
-            wp.tile_store(dq_dof[row], delta)
+            wp.tile_store(dq_dof[row], delta, bounds_check=False)
 
             # Keep this product separately rounded. Fusing it with the
             # subtraction can change the predicted reduction on CUDA.
