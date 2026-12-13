@@ -365,9 +365,9 @@ def eval_spring_forces(model: Model, state: State, particle_f: wp.array):
         )
 
 
-def eval_triangle_forces(model: Model, state: State, control: Control, particle_f: wp.array):
+def eval_triangle_forces(model: Model, state: State, control: Control, particle_f: wp.array, *, launch=wp.launch):
     if model.tri_count:
-        wp.launch(
+        launch(
             kernel=eval_triangle,
             dim=model.tri_count,
             inputs=[
@@ -383,9 +383,9 @@ def eval_triangle_forces(model: Model, state: State, control: Control, particle_
         )
 
 
-def eval_bending_forces(model: Model, state: State, particle_f: wp.array):
+def eval_bending_forces(model: Model, state: State, particle_f: wp.array, *, launch=wp.launch):
     if model.edge_count:
-        wp.launch(
+        launch(
             kernel=eval_bending,
             dim=model.edge_count,
             inputs=[
