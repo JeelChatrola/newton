@@ -2018,10 +2018,8 @@ class TetMesh:
         Returns:
             Flattened boundary triangle indices, 3 per triangle, int32.
         """
-        tet_indices = np.asarray(tet_indices, dtype=np.int32).flatten()
-        tets = tet_indices.reshape(-1, 4)
-        n = len(tets)
-        if n == 0:
+        tets = np.asarray(tet_indices, dtype=np.int32).reshape(-1, 4)
+        if not len(tets):
             return np.array([], dtype=np.int32)
 
         # Each tet contributes 4 faces with specific winding order:
@@ -2044,13 +2042,15 @@ class TetMesh:
         # Sort vertex indices per face to create canonical keys
         sorted_faces = np.sort(all_faces, axis=1)
 
-        # Find unique sorted faces and their counts
-        _, inverse, counts = np.unique(sorted_faces, axis=0, return_inverse=True, return_counts=True)
-
-        # Boundary faces appear exactly once
-        boundary_mask = counts[inverse] == 1
-
-        return all_faces[boundary_mask].astype(np.int32).flatten()
+        # Equal faces are adjacent in sorted order. Mark both sides of each
+        # match, including runs of more than two faces on non-manifold meshes.
+        order = np.lexsort(sorted_faces.T)
+        ordered = sorted_faces[order]
+        shared = np.all(ordered[1:] == ordered[:-1], axis=1)
+        boundary = np.ones(len(all_faces), dtype=bool)
+        boundary[order[:-1][shared]] = False
+        boundary[order[1:][shared]] = False
+        return all_faces[boundary].ravel()
 
     def _compute_surface_triangles(self) -> np.ndarray:
         return TetMesh.compute_surface_triangles(self._tet_indices)
