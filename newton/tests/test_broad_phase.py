@@ -11,7 +11,7 @@ import warp as wp
 
 from newton import NewtonWarning
 from newton._src.geometry import broad_phase_nxn
-from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base
+from newton._src.geometry.broad_phase_sap import _advance_sap_chunk_base, _sap_sort_short_segments
 from newton._src.geometry.flags import ShapeFlags
 from newton.geometry import BroadPhaseAllPairs, BroadPhaseExplicit, BroadPhaseSAP
 from newton.tests.unittest_utils import get_test_devices
@@ -215,6 +215,30 @@ class TestBroadPhase(unittest.TestCase):
                 )
                 np.testing.assert_array_equal(pairs.numpy(), expected)
 
+    def test_replicated_pairs_and_shared_segment(self):
+        """Emit local and shared pairs exactly once for interleaved uniform worlds."""
+        worlds = np.array([-1, 8, 2, 8, -1, 2, 5], dtype=np.int32)
+        flags = np.full(len(worlds), int(ShapeFlags.COLLIDE_SHAPES), dtype=np.int32)
+        flags[-1] = 0
+        expected = [
+            (i, j)
+            for j in range(len(worlds) - 1)
+            for i in range(j)
+            if worlds[i] == -1 or worlds[j] == -1 or worlds[i] == worlds[j]
+        ]
+        for device in get_test_devices():
+            with self.subTest(device=device), wp.ScopedDevice(device):
+                phase = BroadPhaseAllPairs(worlds, flags, device=device)
+                np.testing.assert_array_equal(phase.world_index_map.numpy(), [2, 5, 0, 4, 1, 3, 0, 4, 0, 4])
+                bounds = wp.zeros(len(worlds), dtype=wp.vec3)
+                pairs = wp.empty(len(expected), dtype=wp.vec2i)
+                count = wp.zeros(1, dtype=int)
+                phase.launch(
+                    bounds, bounds, None, wp.ones(len(worlds), dtype=int), wp.array(worlds), len(worlds), pairs, count
+                )
+                self.assertEqual(count.numpy()[0], len(expected))
+                self.assertEqual(sorted(map(tuple, pairs.numpy())), sorted(expected))
+
     def test_explicit_large_pair_warning_thresholds(self):
         """Warn only when total and busiest-world pair thresholds are met."""
         cases = (
@@ -317,6 +341,49 @@ class TestBroadPhase(unittest.TestCase):
             count=broad_phase.max_shapes_per_world,
         )
         self.assertEqual(int(candidate_pair_count.numpy()[0]), 3)
+
+    def test_cpu_short_segment_float_order(self):
+        """Preserve Warp's stable radix order for signed zeros, infinities and NaN payloads."""
+        # Two segments in opposite input orders also check stability of equal keys.
+        bits = np.array(
+            [0x7FC00001, 0, 0x80000000, 0x7F800000, 0xFF800000, 0x7FC00002, 0xFFC00001, 0x7FC00001, 0],
+            dtype=np.uint32,
+        )
+        keys = np.concatenate((bits, bits[::-1]))
+        size = len(keys)
+        candidate = wp.array(keys.view(np.int32), device="cpu")
+        order = wp.array(np.arange(size, dtype=np.int32), device="cpu")
+        reference = wp.array(np.tile(keys.view(np.float32), 2), device="cpu")
+        expected_order = wp.array(np.arange(2 * size, dtype=np.int32), device="cpu")
+        segments = wp.array([0, len(bits), size], dtype=int, device="cpu")
+
+        wp.utils.segmented_sort_pairs(reference, expected_order, size, segments)
+        wp.launch(_sap_sort_short_segments, dim=2, inputs=[candidate, order, len(bits)], device="cpu")
+
+        np.testing.assert_array_equal(candidate.numpy(), reference.numpy()[:size].view(np.int32))
+        np.testing.assert_array_equal(order.numpy(), expected_order.numpy()[:size])
+
+    def test_cpu_segmented_sap_replay(self):
+        """Reorder tied projections and find the updated pairs on CPU graph replay."""
+        centers = np.zeros((4, 3), dtype=np.float32)
+        centers[:, 0] = [0, 0, 5, 5]
+        lower = wp.array(centers - 0.1, dtype=wp.vec3, device="cpu")
+        upper = wp.array(centers + 0.1, dtype=wp.vec3, device="cpu")
+        groups = wp.ones(4, dtype=int, device="cpu")
+        worlds = wp.zeros(4, dtype=int, device="cpu")
+        pairs = wp.empty(6, dtype=wp.vec2i, device="cpu")
+        count = wp.zeros(1, dtype=int, device="cpu")
+        broad_phase = BroadPhaseSAP(worlds, sort_type="segmented", device="cpu")
+        with wp.ScopedCapture(device="cpu", apic=True) as capture:
+            broad_phase.launch(lower, upper, None, groups, worlds, 4, pairs, count, device="cpu")
+
+        for x, expected in (([0, 0, 5, 5], [(0, 1), (2, 3)]), ([5, 0, 0, 5], [(1, 2), (0, 3)])):
+            centers[:, 0] = x
+            lower.assign(centers - 0.1)
+            upper.assign(centers + 0.1)
+            wp.capture_launch(capture.graph)
+            self.assertEqual(int(count.numpy()[0]), len(expected))
+            np.testing.assert_array_equal(pairs.numpy()[: len(expected)], expected)
 
     def test_sap_broadphase_auto(self):
         """Generate correct SAP pairs with automatic sort selection."""
