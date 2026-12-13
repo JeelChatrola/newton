@@ -2227,27 +2227,30 @@ def validate_triangle_mesh(
     shortest_alt = 2.0 * area / np.maximum(longest, eps)
     aspect = longest / np.maximum(shortest_alt, eps)
 
-    def _ang(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        an = np.maximum(np.linalg.norm(a, axis=1), eps)
-        bn = np.maximum(np.linalg.norm(b, axis=1), eps)
-        cos = np.einsum("ij,ij->i", a, b) / (an * bn)
-        return np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
-
-    min_angle_arr = np.minimum(_ang(e01, -e20), np.minimum(_ang(-e01, e12), _ang(-e12, e20)))
+    # The smallest angle has the largest cosine. Reuse the edge lengths and
+    # evaluate arccos once per triangle.
+    len01 = np.maximum(len01, eps)
+    len12 = np.maximum(len12, eps)
+    len20 = np.maximum(len20, eps)
+    cos0 = np.einsum("ij,ij->i", e01, -e20) / (len01 * len20)
+    cos1 = np.einsum("ij,ij->i", -e01, e12) / (len01 * len12)
+    cos2 = np.einsum("ij,ij->i", -e12, e20) / (len12 * len20)
+    max_cos = np.maximum(cos0, np.maximum(cos1, cos2))
+    min_angle_arr = np.degrees(np.arccos(np.clip(max_cos, -1.0, 1.0)))
 
     issues: list[str] = []
 
-    n_degen = int(np.sum(area < min_area))
+    n_degen = np.count_nonzero(area < min_area)
     if n_degen > 0:
         issues.append(f"{n_degen} triangle(s) with area < {min_area} m\u00b2")
 
-    n_sliver = int(np.sum(aspect > max_aspect_ratio))
+    n_sliver = np.count_nonzero(aspect > max_aspect_ratio)
     if n_sliver > 0:
         issues.append(
             f"{n_sliver} sliver triangle(s) with aspect ratio > {max_aspect_ratio} (worst: {float(aspect.max()):.1f})"
         )
 
-    n_small_angle = int(np.sum(min_angle_arr < min_angle_deg))
+    n_small_angle = np.count_nonzero(min_angle_arr < min_angle_deg)
     if n_small_angle > 0:
         issues.append(
             f"{n_small_angle} triangle(s) with minimum angle < {min_angle_deg}\u00b0"
@@ -2330,24 +2333,22 @@ def validate_tet_mesh(
     v2 = vertices[indices[:, 2]]
     v3 = vertices[indices[:, 3]]
 
-    d1 = v1 - v0
-    d2 = v2 - v0
-    d3 = v3 - v0
-    vol = np.einsum("ij,ij->i", d1, np.cross(d2, d3)) / 6.0
-
-    issues: list[str] = []
-
-    n_inverted = int(np.sum(vol < 0))
-    if n_inverted > 0:
-        issues.append(f"{n_inverted}/{n_tets} inverted tetrahedron(s) (negative volume)")
-
-    n_degen = int(np.sum(np.abs(vol) < min_volume))
-    if n_degen > 0:
-        issues.append(f"{n_degen}/{n_tets} tetrahedron(s) with volume < {min_volume} m\u00b3")
-
     e01 = v1 - v0
     e02 = v2 - v0
     e03 = v3 - v0
+    vol = np.einsum("ij,ij->i", e01, np.cross(e02, e03)) / 6.0
+
+    issues: list[str] = []
+
+    n_inverted = np.count_nonzero(vol < 0)
+    if n_inverted > 0:
+        issues.append(f"{n_inverted}/{n_tets} inverted tetrahedron(s) (negative volume)")
+
+    abs_vol = np.abs(vol)
+    n_degen = np.count_nonzero(abs_vol < min_volume)
+    if n_degen > 0:
+        issues.append(f"{n_degen}/{n_tets} tetrahedron(s) with volume < {min_volume} m\u00b3")
+
     e12 = v2 - v1
     e13 = v3 - v1
     e23 = v3 - v2
@@ -2360,18 +2361,20 @@ def validate_tet_mesh(
         + np.sum(e23**2, axis=1)
     )
     eps = 1e-30
-    abs_vol = np.abs(vol)
     eta = 12.0 * np.cbrt(3.0 * abs_vol) ** 2 / np.maximum(l_sq_sum, eps)
-    n_sliver = int(np.sum(eta < min_eta))
+    n_sliver = np.count_nonzero(eta < min_eta)
     if n_sliver > 0:
         issues.append(
             f"{n_sliver}/{n_tets} sliver tetrahedron(s) (shape quality eta < {min_eta}; worst: {float(eta.min()):.4f})"
         )
 
     face_combos = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)]
-    all_faces = np.concatenate([np.sort(indices[:, combo], axis=1) for combo in face_combos])
-    _, counts = np.unique(all_faces, axis=0, return_counts=True)
-    n_nonmanifold = int(np.sum(counts > 2))
+    # Sort each tet once. Its four subfaces are then already canonical.
+    ordered = np.sort(indices, axis=1)
+    all_faces = np.ascontiguousarray(ordered[:, face_combos])
+    face = np.dtype((np.void, 3 * all_faces.dtype.itemsize))
+    _, counts = np.unique(all_faces.view(face), return_counts=True)
+    n_nonmanifold = np.count_nonzero(counts > 2)
     if n_nonmanifold > 0:
         issues.append(f"{n_nonmanifold} non-manifold face(s) shared by more than 2 tetrahedra")
 
