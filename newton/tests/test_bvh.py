@@ -62,6 +62,8 @@ class TestModelBvh(unittest.TestCase):
 
         self.assertIsNotNone(model.bvh_shapes)
         model.bvh_refit_shapes(state)
+        # Without variant rows there is no mask to maintain on refit.
+        self.assertEqual(model._bvh_shape_active_leaves.ptr, model.bvh_shape_enabled.ptr)
 
         particle_model = self._build_single_particle_scene()
         particle_state = particle_model.state()
