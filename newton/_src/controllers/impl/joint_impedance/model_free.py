@@ -31,6 +31,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from ....utils.selection import _ragged_arange
 from ...controller import ControllerBase
 from ...utils import _bake_optional_float_array, _validate_array
 from .._common import (
@@ -226,18 +227,9 @@ class ControllerJointImpedanceModelFree(ControllerBase):
         offsets_np = np.zeros(controlled_robot_count, dtype=np.int32)
         offsets_np[1:] = np.cumsum(controlled_dofs_per_robot_np[:-1])
         self._dof_offsets = wp.array(offsets_np, dtype=wp.int32, device=self._device)
-        self._robot_of_dof = wp.array(
-            np.repeat(np.arange(controlled_robot_count, dtype=np.int32), controlled_dofs_per_robot_np),
-            dtype=wp.int32,
-            device=self._device,
-        )
-        self._slot_of_dof = wp.array(
-            np.concatenate(
-                [np.arange(n, dtype=np.int32) for n in controlled_dofs_per_robot_np] or [np.empty(0, np.int32)]
-            ),
-            dtype=wp.int32,
-            device=self._device,
-        )
+        robots, slots = _ragged_arange(0, controlled_dofs_per_robot_np)
+        self._robot_of_dof = wp.array(robots, dtype=wp.int32, device=self._device)
+        self._slot_of_dof = wp.array(slots, dtype=wp.int32, device=self._device)
 
         self._stiffness_baked = _bake_optional_float_array(
             stiffness, total_controlled_dofs, device=self._device, requires_grad=self._requires_grad

@@ -320,6 +320,9 @@ class CustomAttribute:
         if self.dtype is str:
             return [self.default] * count
 
+        if count == 0:
+            return wp.empty(0, dtype=self.dtype, requires_grad=requires_grad, device=device)
+
         if isinstance(self.default, (list, tuple, np.ndarray)):
             arr = [self.default] * count
             return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
@@ -405,7 +408,12 @@ class CustomAttribute:
                             if n < count:
                                 out[n:] = default_np
                             if n > 0:
-                                if not any(v is None for v in src):
+                                # Replication can repeat one authored object across all rows.
+                                # Identity also handles array values and preserves signed zeros.
+                                first = src[0]
+                                if all(v is first for v in src):
+                                    out[:n] = default_np if first is None else _pack_items([first])[0]
+                                elif not any(v is None for v in src):
                                     out[:n] = _pack_items(src)
                                 else:
                                     out[:n] = default_np

@@ -4347,7 +4347,8 @@ class TestSCCSolver(NewtonTestCase):
         wp.launch(
             kernel=_prepare_contact_pair_sort,
             dim=contact_count,
-            inputs=[contacts_model_active, contacts_gid_ab, sorter.sorted_keys, sorter.sorted_to_unsorted_map],
+            inputs=[contacts_model_active, contacts_wid, contacts_gid_ab, 0],
+            outputs=[sorter.sorted_keys, sorter.sorted_to_unsorted_map],
             device=self.device,
         )
         wp.utils.radix_sort_pairs(sorter.sorted_keys_int64, sorter.sorted_to_unsorted_map, contact_count)
@@ -4393,6 +4394,16 @@ class TestSCCSolver(NewtonTestCase):
         )
 
         np.testing.assert_array_equal(sorter.sorted_to_unsorted_map.numpy()[:contact_count], [3, 1, 4, 0, 5, 2])
+        # The combined key must preserve the two stable sorts, including ties.
+        wp.launch(
+            kernel=_prepare_contact_pair_sort,
+            dim=contact_count,
+            inputs=[contacts_model_active, contacts_wid, contacts_gid_ab, 3],
+            outputs=[sorter.sorted_keys, sorter.sorted_to_unsorted_map],
+            device=self.device,
+        )
+        wp.utils.radix_sort_pairs(sorter.sorted_keys_int64, sorter.sorted_to_unsorted_map, contact_count, end_bit=5)
+        np.testing.assert_array_equal(sorter.sorted_to_unsorted_map.numpy()[:contact_count], [3, 1, 4, 0, 5, 2])
         np.testing.assert_array_equal(contact_indices.numpy(), [3, 1, 4, 0, 5, 2])
         np.testing.assert_array_equal(inequality_order.numpy(), [0, 1, 2, -1, 0, 1, 2, -1])
         np.testing.assert_array_equal(contacts_wid.numpy(), [1, 0, 1, 0, 0, 1])
@@ -4411,7 +4422,8 @@ class TestSCCSolver(NewtonTestCase):
         wp.launch(
             kernel=_prepare_contact_pair_sort,
             dim=contact_count,
-            inputs=[active, gids, sorter.sorted_keys, sorter.sorted_to_unsorted_map],
+            inputs=[active, None, gids, 0],
+            outputs=[sorter.sorted_keys, sorter.sorted_to_unsorted_map],
             device=self.device,
         )
         wp.utils.radix_sort_pairs(sorter.sorted_keys_int64, sorter.sorted_to_unsorted_map, contact_count)

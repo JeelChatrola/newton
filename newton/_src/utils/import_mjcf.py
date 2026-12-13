@@ -15,6 +15,7 @@ import numpy as np
 import warp as wp
 
 from ..core import quat_between_axes
+from ..core.host_transform import transform_copy, transform_inverse, transform_multiply
 from ..core.types import Axis, AxisType, Sequence, Transform, vec10
 from ..exceptions import NewtonWarning
 from ..geometry import GeoType, Mesh, ShapeFlags, compute_inertia_shape
@@ -27,7 +28,7 @@ from ..geometry.utils import (
 )
 from ..sim import JointTargetMode, JointType, ModelBuilder
 from ..sim.enums import friction_mode_from_condim
-from ..sim.model import Model
+from ..sim.model import Model, _group_rows
 from ..solvers.mujoco import dcmotor
 from ..solvers.mujoco.collision_masks import compile_collision_masks
 from ..solvers.mujoco.constants import (
@@ -305,17 +306,10 @@ def _has_inconsistent_orientation(vertices: np.ndarray, faces: np.ndarray) -> bo
     faces = faces[areas > np.sqrt(_MJ_MINVAL)]
     if len(faces) == 0:
         return False
-    vertex_keys = vertices.view(np.dtype((np.void, 3 * vertices.itemsize))).ravel()
-    _, unique = np.unique(vertex_keys, return_inverse=True)
-    faces = unique.astype(np.int64, copy=False)[faces]
-    stride = np.int64(len(vertices) + 1)
-    edges = np.concatenate(
-        (
-            faces[:, 0] * stride + faces[:, 1],
-            faces[:, 1] * stride + faces[:, 2],
-            faces[:, 2] * stride + faces[:, 0],
-        )
-    )
+    _, vertex_ids = _group_rows(*vertices.T)
+    faces = vertex_ids[faces]
+    # Keep direction so the two opposite uses of a manifold edge stay distinct.
+    edges = Mesh._edge_keys(faces, faces[:, [1, 2, 0]], len(vertices)).ravel()
     edges.sort()
     return bool(np.any(edges[1:] == edges[:-1]))
 
@@ -849,7 +843,7 @@ def parse_mjcf(
     if xform is None:
         xform = wp.transform_identity()
     else:
-        xform = wp.transform(*xform)
+        xform = transform_copy(xform)
 
     if path_resolver is None:
         path_resolver = _default_path_resolver
@@ -1556,7 +1550,7 @@ def parse_mjcf(
         ]
 
     axis_xform = wp.transform(wp.vec3(0.0), quat_between_axes(up_axis, builder.up_axis))
-    xform = xform * axis_xform
+    xform = transform_multiply(xform, axis_xform)
 
     def parse_float(attrib, key, default) -> float:
         if key in attrib:
@@ -1609,7 +1603,15 @@ def parse_mjcf(
             )
             return wp.types.vector(len(default), wp.float32)(*([float(out[0])] * len(default)))
 
-        return wp.types.vector(length, wp.float32)(out)
+        return wp.types.vector(length, wp.float32).from_buffer_copy(out)
+
+    unit_scale = type(scale) in (float, np.float32) and scale == 1.0
+
+    def scale_vec(value):
+        if unit_scale and len(value) == 3:
+            # Warp's vec3 * float result has the canonical vec3 type.
+            return wp.vec3.from_buffer_copy(value)
+        return value * scale
 
     autolimits = compiler_attribs.get("autolimits", "true").lower() == "true"
 
@@ -1717,7 +1719,7 @@ def parse_mjcf(
             zaxis = np.array(attrib["zaxis"].split(), dtype=float)
             zaxis /= np.linalg.norm(zaxis)
             return quat_from_zaxis(zaxis)
-        return wp.quat_identity()
+        return wp.quat(0.0, 0.0, 0.0, 1.0)
 
     def quat_from_zaxis(zaxis: np.ndarray) -> wp.quat:
         """Rotate local +Z onto the unit vector ``zaxis`` like MuJoCo's ``mjuu_z2quat``."""
@@ -1759,7 +1761,7 @@ def parse_mjcf(
         # Build the segment frame locally, then compose it with the parent frame so the parent's
         # rotation about the segment axis is kept (MuJoCo composes the frame after the segment).
         if incoming_xform is not None:
-            local_xform = incoming_xform * local_xform
+            local_xform = transform_multiply(incoming_xform, local_xform)
         return local_xform, half_length
 
     def parse_shapes(
@@ -1817,12 +1819,12 @@ def parse_mjcf(
             if ignore_geom:
                 continue
 
-            geom_size = parse_vec(geom_attrib, "size", [1.0, 1.0, 1.0]) * scale
-            geom_pos = parse_vec(geom_attrib, "pos", (0.0, 0.0, 0.0)) * scale
+            geom_size = scale_vec(parse_vec(geom_attrib, "size", [1.0, 1.0, 1.0]))
+            geom_pos = scale_vec(parse_vec(geom_attrib, "pos", (0.0, 0.0, 0.0)))
             geom_rot = parse_orientation(geom_attrib)
             tf = wp.transform(geom_pos, geom_rot)
             if incoming_xform is not None:
-                tf = incoming_xform * tf
+                tf = transform_multiply(incoming_xform, tf)
 
             if "fromto" in geom_attrib and geom_type in {"box", "ellipsoid"}:
                 # MuJoCo spans the segment along local Z and uses size[0] for both cross-section axes.
@@ -2442,10 +2444,10 @@ def parse_mjcf(
                 else:
                     site_size = np.array([site_size[0], site_size[0], half_length], dtype=np.float32)
             else:
-                site_pos = parse_vec(site_attrib, "pos", (0.0, 0.0, 0.0)) * scale
+                site_pos = scale_vec(parse_vec(site_attrib, "pos", (0.0, 0.0, 0.0)))
                 site_xform = wp.transform(site_pos, parse_orientation(site_attrib))
                 if incoming_xform is not None:
-                    site_xform = incoming_xform * site_xform
+                    site_xform = transform_multiply(incoming_xform, site_xform)
 
             site_size = wp.vec3(site_size)
 
@@ -2510,10 +2512,10 @@ def parse_mjcf(
             if camera_attrib.get("mode", "fixed") != "fixed":
                 tracking_camera_names.append(camera_name)
 
-            camera_pos = parse_vec(camera_attrib, "pos", (0.0, 0.0, 0.0)) * scale
+            camera_pos = scale_vec(parse_vec(camera_attrib, "pos", (0.0, 0.0, 0.0)))
             camera_xform = wp.transform(camera_pos, parse_orientation(camera_attrib))
             if incoming_xform is not None:
-                camera_xform = incoming_xform * camera_xform
+                camera_xform = transform_multiply(incoming_xform, camera_xform)
 
             # MuJoCo's resolution defaults to 1 1.
             resolution = (1, 1)
@@ -2584,7 +2586,7 @@ def parse_mjcf(
 
     def get_frame_xform(frame_element, incoming_xform: wp.transform) -> wp.transform:
         """Compute composed transform for a frame element."""
-        frame_pos = parse_vec(frame_element.attrib, "pos", (0.0, 0.0, 0.0)) * scale
+        frame_pos = scale_vec(parse_vec(frame_element.attrib, "pos", (0.0, 0.0, 0.0)))
         frame_rot = parse_orientation(frame_element.attrib)
         return incoming_xform * wp.transform(frame_pos, frame_rot)
 
@@ -2942,19 +2944,22 @@ def parse_mjcf(
         body_ori = parse_orientation(body_attrib)
 
         # Create local transform from parsed position and orientation
-        local_xform = wp.transform(body_pos * scale, body_ori)
+        local_xform = wp.transform(scale_vec(body_pos), body_ori)
 
         parent_xform = incoming_xform if incoming_xform is not None else xform
         if override_root_xform and is_mjcf_root:
             world_xform = parent_xform
         else:
-            world_xform = parent_xform * local_xform
+            world_xform = transform_multiply(parent_xform, local_xform)
 
         # For joint positioning, compute body position relative to the actual parent body
         if parent >= 0:
             # Look up parent body's world transform and compute relative position
             parent_body_xform = builder.body_q[parent]
-            relative_xform = wp.transform_inverse(parent_body_xform) * world_xform
+            if type(parent_body_xform) is wp.transform:
+                relative_xform = transform_multiply(transform_inverse(parent_body_xform), world_xform)
+            else:
+                relative_xform = wp.transform_inverse(parent_body_xform) * world_xform
             body_pos_for_joints = relative_xform.p
             body_ori_for_joints = relative_xform.q
         else:
@@ -3024,7 +3029,7 @@ def parse_mjcf(
             if authored_joint_name:
                 raw_joint_names.append(authored_joint_name)
             joint_name.append(sanitize_name(raw_joint_name))
-            joint_pos.append(parse_vec(joint_attrib, "pos", (0.0, 0.0, 0.0)) * scale)
+            joint_pos.append(scale_vec(parse_vec(joint_attrib, "pos", (0.0, 0.0, 0.0))))
             joint_range = parse_vec(joint_attrib, "range", (default_joint_limit_lower, default_joint_limit_upper))
             joint_armature.append(parse_float(joint_attrib, "armature", default_joint_armature) * armature_scale)
 
@@ -3486,7 +3491,7 @@ def parse_mjcf(
             else:
                 inertial_attrib = inertial.attrib
             # overwrite inertial parameters if defined
-            inertial_pos = parse_vec(inertial_attrib, "pos", (0.0, 0.0, 0.0)) * scale
+            inertial_pos = scale_vec(parse_vec(inertial_attrib, "pos", (0.0, 0.0, 0.0)))
             inertial_rot = parse_orientation(inertial_attrib)
 
             inertial_frame = wp.transform(inertial_pos, inertial_rot)

@@ -147,19 +147,14 @@ def parse_custom_attributes(
             name = attr.usd_attribute_name
             transformer = attr.usd_value_transformer
         if transformer is None:
-
-            def transform(
-                x: str, _context: dict[str, Any] | None, dtype: Any = attr.dtype, default: Any = attr.default
-            ) -> Any:
-                return string_to_warp(x, dtype, default)
-
-            transformer = transform
-
+            dtype, default = attr.dtype, attr.default
         if name is None:
             name = attr.name
         dict_value = dictlike.get(name)
         if dict_value is not None:
-            value = transformer(dict_value, context)
+            value = (
+                string_to_warp(dict_value, dtype, default) if transformer is None else transformer(dict_value, context)
+            )
             if value is None:
                 # Treat None as "undefined" so defaults are applied later.
                 continue

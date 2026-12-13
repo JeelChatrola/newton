@@ -1,0 +1,1 @@
+Reduce CUDA sorting work for large contact buffers in Kamino's sparse SCC solver. Combine the world and geometry pair into a single sort key when they fit, and compute contact offsets in parallel for larger batches. No migration is required.

@@ -25,6 +25,7 @@ from ..sim.articulation import _eval_mass_matrix, eval_fk, eval_jacobian
 from ..sim.enums import JointType
 from ..sim.model import Model
 from ..sim.state import State
+from ..utils.selection import _ragged_arange
 
 __all__ = ["JointSpaceResponse"]
 
@@ -319,24 +320,18 @@ class JointSpaceResponse:
         joint_qd_start = model.joint_qd_start.numpy()
         articulation_start = model.articulation_start.numpy()
         articulation_end = model.articulation_end.numpy()
-        starts = []
-        counts = []
-        for a in range(art_count):
-            base = int(joint_qd_start[int(articulation_start[a])])
-            end = int(joint_qd_start[int(articulation_end[a])])
-            starts.append(base)
-            counts.append(end - base)
+        starts = joint_qd_start[articulation_start[:art_count]]
+        counts = joint_qd_start[articulation_end] - starts
         self._art_dof_counts_host = counts
         self._art_dof_count = wp.array(counts, dtype=wp.int32, device=device)
         self._art_dof_start = wp.array(starts, dtype=wp.int32, device=device)
 
         # Reverse lookup used to scatter a solver's mass matrix into the blocks.
-        dof_articulation = [-1] * model.joint_dof_count
-        dof_local_index = [0] * model.joint_dof_count
-        for a in range(art_count):
-            for k in range(counts[a]):
-                dof_articulation[starts[a] + k] = a
-                dof_local_index[starts[a] + k] = k
+        dof_articulation = np.full(model.joint_dof_count, -1, dtype=np.int32)
+        dof_local_index = np.zeros(model.joint_dof_count, dtype=np.int32)
+        groups, indices = _ragged_arange(starts, counts)
+        dof_articulation[indices] = groups
+        dof_local_index[indices] = indices - starts[groups]
         self._dof_articulation = wp.array(dof_articulation, dtype=wp.int32, device=device)
         self._dof_local_index = wp.array(dof_local_index, dtype=wp.int32, device=device)
 
@@ -369,10 +364,14 @@ class JointSpaceResponse:
             self._uniform_dofs_per_world = model.joint_dof_count
         elif model.joint_dof_world_start is not None:
             bounds = model.joint_dof_world_start.numpy()
-            counts = {int(bounds[w + 1] - bounds[w]) for w in range(model.world_count)}
-            n_global = int(bounds[-1] - bounds[-2])
-            if len(counts) == 1 and n_global == 0 and sum(counts) * model.world_count == model.joint_dof_count:
-                self._uniform_dofs_per_world = counts.pop()
+            widths = np.diff(bounds[: model.world_count + 1])
+            if (
+                widths.size
+                and np.all(widths == widths[0])
+                and bounds[-1] == bounds[-2]
+                and widths.sum() == model.joint_dof_count
+            ):
+                self._uniform_dofs_per_world = int(widths[0])
 
         # Sized for the model's own layout so refresh_from_solve() can be captured
         # straight away; a dof_map of a different width resizes it on first use.

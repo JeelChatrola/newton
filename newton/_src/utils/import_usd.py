@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import copy
+import ctypes
 import inspect
 import itertools
 import logging
@@ -29,6 +30,7 @@ import warp as wp
 
 from ..core import quat_between_axes
 from ..core._warnings import _external_warning_stacklevel
+from ..core.host_transform import _builtin, transform_inverse, transform_multiply, transform_vector
 from ..core.types import Axis, Transform
 from ..geometry import Mesh, ShapeFlags
 from ..sim.builder import ModelBuilder
@@ -967,7 +969,16 @@ def parse_usd(
     visuals = _UsdVisuals(stage)
 
     def _xform_to_mat44(xform: wp.transform) -> wp.mat44:
-        return wp.transform_compose(xform.p, xform.q, wp.vec3(1.0))
+        # All import frames here are rigid. Fill the float32 matrix directly to
+        # keep the host path from dispatching a scaled transform composition.
+        matrix = wp.mat44()
+        values = np.asarray(matrix).reshape(4, 4)
+        rotation = wp.mat33()
+        _builtin("wp_builtin_quat_to_matrix_quatf")(xform.q, ctypes.byref(rotation))
+        values[:3, :3] = np.asarray(rotation).reshape(3, 3)
+        values[:3, 3] = xform.p
+        values[3, 3] = 1.0
+        return matrix
 
     def _has_api_schema(prim: Usd.Prim, schema_name: str) -> bool:
         return bool(prim and prim.IsValid() and usd.has_applied_api_schema(prim, schema_name))
@@ -1026,7 +1037,7 @@ def parse_usd(
         body_prim = stage.GetPrimAtPath(body_path)
         body_world = usd.get_transform(body_prim, local=False, xform_cache=xform_cache)
         target_world = usd.get_transform(target_prim, local=False, xform_cache=xform_cache)
-        local_tf = wp.transform_inverse(body_world) * target_world
+        local_tf = transform_multiply(transform_inverse(body_world), target_world)
         return (body_idx, local_tf.p)
 
     def _get_first_target(prim: Usd.Prim, rel_name: str) -> str:
@@ -1107,16 +1118,21 @@ def parse_usd(
 
     bodies_with_visual_shapes: set[int] = set()
     body_site_frame_cache = {}
+    last_body_pose: bytes | None = None
+    last_inverse_body = wp.mat44()
 
-    def _get_prim_world_mat(prim, articulation_root_xform, incoming_world_xform):
+    def _mul_mat44(a: wp.mat44, b: wp.mat44) -> wp.mat44:
+        product = wp.mat44()
+        _builtin("wp_builtin_mul_mat44f_mat44f")(a, b, ctypes.byref(product))
+        return product
+
+    def _get_prim_world_mat(prim, articulation_root_xform, apply_incoming):
         prim_world_mat = usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
         if articulation_root_xform is not None:
-            rebase_mat = _xform_to_mat44(wp.transform_inverse(articulation_root_xform))
-            prim_world_mat = rebase_mat @ prim_world_mat
-        if incoming_world_xform is not None:
-            # Apply the incoming world transform in model space (static shapes or when using body_xform).
-            incoming_mat = _xform_to_mat44(incoming_world_xform)
-            prim_world_mat = incoming_mat @ prim_world_mat
+            rebase_mat = _xform_to_mat44(transform_inverse(articulation_root_xform))
+            prim_world_mat = _mul_mat44(rebase_mat, prim_world_mat)
+        if apply_incoming:
+            prim_world_mat = _mul_mat44(incoming_world_mat, prim_world_mat)
         return prim_world_mat
 
     def _load_visual_shape_children(
@@ -1152,6 +1168,8 @@ def parse_usd(
             allow_visual_shapes: Whether non-site geometry may be loaded from this subtree.
             recurse: Whether to inspect child prims after processing ``prim``.
         """
+        nonlocal last_body_pose
+
         if _owns_descendants(prim):
             return
         path_name = str(prim.GetPath())
@@ -1162,7 +1180,12 @@ def parse_usd(
                 _load_visual_shape_children(parent_body_id, prim, body_xform, articulation_root_xform, False)
             return
 
-        is_site = usd.has_applied_api_schema(prim, "NewtonSiteAPI") or usd.has_applied_api_schema(prim, "MjcSiteAPI")
+        # Unregistered schema tokens live in raw list-op metadata. Read it once
+        # for both site APIs on prims whose type has neither registered schema.
+        is_site = prim.HasAPI("NewtonSiteAPI") or prim.HasAPI("MjcSiteAPI")
+        if not is_site:
+            authored_schemas = usd._get_raw_api_schemas(prim)
+            is_site = "NewtonSiteAPI" in authored_schemas or "MjcSiteAPI" in authored_schemas
         if not is_site and path_name in deformable_visual_exclude_paths:
             if recurse:
                 _load_visual_shape_children(
@@ -1200,16 +1223,21 @@ def parse_usd(
         prim_world_mat = _get_prim_world_mat(
             prim,
             articulation_root_xform,
-            incoming_world_xform if (parent_body_id == -1 or body_xform is not None) else None,
+            parent_body_id == -1 or body_xform is not None,
         )
         if body_xform is not None:
             # Use the body transform used by the builder to avoid USD/physics pose mismatches.
-            body_world_mat = _xform_to_mat44(body_xform)
-            rel_mat = wp.inverse(body_world_mat) @ prim_world_mat
+            body_key = bytes(body_xform)
+            # Children of a body are visited together. Keep just its last
+            # inverse, checking the pose value in case an import callback edited it.
+            if body_key != last_body_pose:
+                _builtin("wp_builtin_inverse_mat44f")(_xform_to_mat44(body_xform), ctypes.byref(last_inverse_body))
+                last_body_pose = body_key
+            rel_mat = _mul_mat44(last_inverse_body, prim_world_mat)
         else:
             rel_mat = prim_world_mat
 
-        xform_pos, xform_rot, scale = wp.transform_decompose(rel_mat)
+        xform_pos, xform_rot, scale = usd._decompose_float32_matrix(rel_mat)
         if is_site and body_xform is not None:
             # Subtracting the float32 world positions above loses small site offsets
             # far from the origin. Redo the subtraction in USD double precision and
@@ -1456,12 +1484,12 @@ def parse_usd(
             rot = rigid_body_desc.rotation
             origin = wp.transform(rigid_body_desc.position, usd.value_to_warp(rot))
             if incoming_xform is not None:
-                origin = wp.mul(incoming_xform, origin)
+                origin = transform_multiply(incoming_xform, origin)
         path = str(prim.GetPath())
 
         is_kinematic = rigid_body_desc.kinematicBody
-        linear_velocity = wp.transform_vector(origin, wp.vec3(*rigid_body_desc.linearVelocity))
-        angular_velocity = wp.transform_vector(
+        linear_velocity = transform_vector(origin, wp.vec3(*rigid_body_desc.linearVelocity))
+        angular_velocity = transform_vector(
             origin,
             DegreesToRadian * wp.vec3(*rigid_body_desc.angularVelocity),
         )
@@ -1728,12 +1756,13 @@ def parse_usd(
             raise ValueError(f"{scene_path}: transformed gravity must contain only finite SI values.")
         resolved_mpm_gravity = gravity
 
+    incoming_world_mat = _xform_to_mat44(incoming_world_xform)
     path_particle_map, particle_scene_prim = import_particles(
         builder,
         root_prim,
         ignore_paths=ignore_paths,
         xform_cache=xform_cache,
-        incoming_world_mat=_xform_to_mat44(incoming_world_xform),
+        incoming_world_mat=incoming_world_mat,
         linear_unit=linear_unit,
         mass_unit=mass_unit,
         scene_preflight=_preflight_mpm_scene,

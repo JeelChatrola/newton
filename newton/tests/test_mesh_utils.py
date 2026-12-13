@@ -101,6 +101,26 @@ class TestComputeVertexNormals(unittest.TestCase):
 
 
 class TestPrimitiveMeshes(unittest.TestCase):
+    def test_sphere_and_ellipsoid_grid(self) -> None:
+        """Preserve seam UVs, outward normals and triangle order on a non-square grid."""
+        for create, radii in ((newton.Mesh.create_sphere, (2.0,)), (newton.Mesh.create_ellipsoid, (2.0, 3.0, 1.0))):
+            with self.subTest(create=create.__name__):
+                mesh = create(*radii, num_latitudes=4, num_longitudes=7, compute_inertia=False)
+                points = mesh.vertices.reshape(5, 8, 3)
+                np.testing.assert_allclose(points[:, 0], points[:, -1], atol=1.0e-7)
+                np.testing.assert_array_equal(mesh.uvs.reshape(5, 8, 2)[:, 0, 0], 0)
+                np.testing.assert_array_equal(mesh.uvs.reshape(5, 8, 2)[:, -1, 0], 1)
+                normals = mesh.vertices / np.square(radii)
+                normals /= np.linalg.norm(normals, axis=1, keepdims=True)
+                np.testing.assert_allclose(mesh.normals, normals, atol=1.0e-7)
+                np.testing.assert_array_equal(mesh.indices[:6], [0, 1, 8, 8, 1, 9])
+                reversed_mesh = create(
+                    *radii, num_latitudes=4, num_longitudes=7, reverse_winding=True, compute_inertia=False
+                )
+                np.testing.assert_array_equal(
+                    reversed_mesh.indices.reshape(-1, 3), mesh.indices.reshape(-1, 3)[:, [0, 2, 1]]
+                )
+
     def test_capsule_topology(self) -> None:
         """Verify closed, outward capsule faces and shared cylinder equators."""
         for axis in newton.Axis:

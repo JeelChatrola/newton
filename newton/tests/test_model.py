@@ -116,6 +116,35 @@ class TestModelAttributeSpecs(unittest.TestCase):
             namespace.legacy = [2.0]
         np.testing.assert_array_equal(target.numpy(), [2.0])
 
+    def test_state_control_follow_live_attribute_metadata(self):
+        """Apply spec-only and legacy registrations, overrides, and deprecations at allocation time."""
+        model = ModelBuilder().finalize(device="cpu")
+        once = newton.Model.AttributeFrequency.ONCE
+        assignment = newton.Model.AttributeAssignment
+        model.reading = [4]
+        model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.MODEL)
+        self.assertFalse(hasattr(model.state(), "reading"))
+        self.assertFalse(hasattr(model.state(), "reading"))
+        model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.STATE)
+        self.assertIs(model.state().reading, model.reading)
+
+        model.attribute_assignment["reading"] = assignment.CONTROL
+        model.legacy = [7]
+        model.attribute_frequency["legacy"] = once
+        model.attribute_assignment["legacy"] = assignment.CONTROL
+        self.assertFalse(hasattr(model.state(), "reading"))
+        control = model.control()
+        self.assertIs(control.reading, model.reading)
+        self.assertIs(control.legacy, model.legacy)
+        self.assertEqual(control._attribute_frequency["reading"], once)
+        self.assertEqual(control._attribute_frequency["legacy"], once)
+
+        model.attribute_specs["reading"] = newton.Model.AttributeSpec(once, assignment.CONTROL, deprecated=True)
+        del model.attribute_assignment["legacy"]
+        control = model.control()
+        self.assertFalse(hasattr(control, "reading"))
+        self.assertFalse(hasattr(control, "legacy"))
+
     def test_attribute_frequencies_have_count_metadata(self):
         """Resolve every indexed frequency through its declared count attribute."""
         model = newton.ModelBuilder().finalize(device="cpu")
@@ -618,7 +647,10 @@ class TestModelMesh(unittest.TestCase):
             ],
             dtype=np.float32,
         )
-        mesh = newton.Mesh(vertices, [0, 1, 2], compute_inertia=False)
+        indices = np.array([0, 1, 2], dtype=np.int32)
+        mesh = newton.Mesh(vertices, indices, compute_inertia=False)
+        indices[:] = 0
+        np.testing.assert_array_equal(mesh.indices, [0, 1, 2])
 
         with self.assertRaisesRegex(ValueError, "negative index -1"):
             mesh.indices = [0, 1, -1]
@@ -1231,6 +1263,25 @@ class TestModelMesh(unittest.TestCase):
                 np.testing.assert_array_equal(
                     rebuilt.tri_edge_indices[owned], np.argsort(order)[derived.tri_edge_indices[owned]]
                 )
+
+    def test_mesh_adjacency_large_pre_numbered_duplicates(self):
+        """Preserve first-edge ownership, coincident faces, and unregistered slots at scale."""
+        base_tris = np.array([[0, 1, 2], [0, 1, 2], [4, 5, 6]], dtype=np.int32)
+        base_edges = np.array([[2, 2, 0, 1], [2, -1, 1, 0], [0, 0, 1, 2], [1, 1, 2, 0], [-1, -1, 4, 5]], dtype=np.int32)
+        base_edge_tris = np.array([[0, 1], [-1, -1], [0, 1], [0, 1], [-1, -1]], dtype=np.int32)
+        base_tri_edges = np.array([[0, 2, 3], [0, 2, 3], [-1, -1, -1]], dtype=np.int32)
+        copies = np.arange(384, dtype=np.int32)[:, None, None]
+        vertex_offsets = copies * 7
+        tris = (base_tris + vertex_offsets).reshape(-1, 3)
+        edges = np.where(base_edges >= 0, base_edges + vertex_offsets, -1).reshape(-1, 4)
+        expected_edge_tris = np.where(base_edge_tris >= 0, base_edge_tris + copies * len(base_tris), -1)
+        expected_tri_edges = np.where(base_tri_edges >= 0, base_tri_edges + copies * len(base_edges), -1)
+        # Two sides lie outside the band. Edge (1, 0) has a different opposite vertex.
+        tris = np.vstack((tris, np.array([[0, 2**31 - 1, 1]], dtype=np.int32)))
+        adjacency = newton.utils.MeshAdjacency(tris, edge_indices=edges)
+        np.testing.assert_array_equal(adjacency.edge_tri_indices, expected_edge_tris.reshape(-1, 2))
+        np.testing.assert_array_equal(adjacency.tri_edge_indices[:-1], expected_tri_edges.reshape(-1, 3))
+        np.testing.assert_array_equal(adjacency.tri_edge_indices[-1], [-1, -1, -1])
 
     def test_mesh_adjacency_to_without_vertex_adjacency_warns(self):
         # to() before init_vertex_adjacency: uploads the topology maps, leaves v_adj_* None + warns.

@@ -12,7 +12,7 @@ import numpy as np
 import warp as wp
 
 from ..exceptions import NewtonWarning
-from ..geometry.types import Mesh
+from ..geometry.types import Mesh, _group_quantized_vertices
 from ..geometry.utils import _load_trimesh
 
 
@@ -183,9 +183,8 @@ def smooth_vertex_normals_by_position(
     normals = compute_vertex_normals(mesh_vertices, mesh_faces)
     if len(mesh_vertices) == 0:
         return normals
-    keys = np.round(mesh_vertices / eps).astype(np.int64)
-    unique_keys, inverse = np.unique(keys, axis=0, return_inverse=True)
-    accum = np.zeros((len(unique_keys), 3), dtype=np.float32)
+    count, inverse = _group_quantized_vertices(np.round(mesh_vertices / eps))
+    accum = np.zeros((count, 3), dtype=np.float32)
     np.add.at(accum, inverse, normals)
     lengths = np.linalg.norm(accum, axis=1, keepdims=True)
     lengths = np.maximum(lengths, 1.0e-8)
@@ -343,6 +342,49 @@ def get_vertex_adjacent_tet_id_order(adjacency: MeshAdjacencyData, vertex: wp.in
     return adjacency.v_adj_tets[offset + tet * 2], adjacency.v_adj_tets[offset + tet * 2 + 1]
 
 
+def _undirected_edge_keys(v0: np.ndarray, v1: np.ndarray) -> np.ndarray:
+    """Pack int32 vertex pairs into int64 keys in signed lexicographic order."""
+    lower = np.minimum(v0, v1).astype(np.int64)
+    upper = np.maximum(v0, v1).astype(np.int64)
+    return (lower << 32) | (upper + (1 << 31))
+
+
+def _find_edges_in_bands(
+    edge_indices: np.ndarray, tri_indices: np.ndarray, next_vertices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Find first edge rows in a bounded dense band of sorted endpoint pairs."""
+    edge_count = len(edge_indices)
+    a, b = edge_indices[:, 2], edge_indices[:, 3]
+    lower = np.minimum(a, b)
+    base = int(lower.min())
+    if base < 0 or int(tri_indices.min()) < 0:
+        return None
+
+    deltas = np.maximum(a, b) - lower
+    width = int(deltas.max()) + 1
+    starts = int(lower.max()) - base + 1
+    table_size = starts * width
+    # Large vertex gaps make a direct lookup wasteful. Limit its extra storage
+    # to eight int32 values per edge and 64 MiB overall.
+    if table_size > min(8 * edge_count, 16_777_216):
+        return None
+
+    table = np.full(table_size, edge_count, dtype=np.int32)
+    indices = (lower - base) * width + deltas
+    np.minimum.at(table, indices, np.arange(edge_count, dtype=np.int32))
+
+    vertex_min = np.minimum(tri_indices, next_vertices)
+    slot_lower = vertex_min - base
+    slot_delta = np.maximum(tri_indices, next_vertices) - vertex_min
+    found = (slot_lower >= 0) & (slot_lower < starts) & (slot_delta < width)
+    # Only in-band slots can index the table.
+    lookup = np.where(found, slot_lower, 0) * width + np.where(found, slot_delta, 0)
+    candidates = table[lookup]
+    found &= candidates != edge_count
+    candidates[~found] = 0
+    return candidates, found
+
+
 class MeshAdjacency:
     """Connectivity tables of a soft (triangle) mesh, consumed by collision and the solvers.
 
@@ -414,7 +456,7 @@ class MeshAdjacency:
             tris = _numpy_int_rows(tri_indices, 3) if tri_indices is not None else np.empty((0, 3), dtype=np.int32)
             self.edge_tri_indices, self.tri_edge_indices = self._build_maps(self.edge_indices, tris)
         elif tri_indices is not None:
-            self.edge_indices, self.edge_tri_indices, self.tri_edge_indices = self._compute_edge_adjacency(tri_indices)
+            self.edge_indices, self.edge_tri_indices, self.tri_edge_indices = self._compute_edge_adjacency(self.indices)
         else:
             self.edge_indices = np.empty((0, 4), dtype=np.int32)
             self.edge_tri_indices = np.empty((0, 2), dtype=np.int32)
@@ -488,45 +530,41 @@ class MeshAdjacency:
 
         # Local edge slots are: (v0, v1 | opposite v2), (v1, v2 | opposite v0),
         # (v2, v0 | opposite v1).
-        entry_v0 = np.stack((tris[:, 0], tris[:, 1], tris[:, 2]), axis=1).reshape(-1)
-        entry_v1 = np.stack((tris[:, 1], tris[:, 2], tris[:, 0]), axis=1).reshape(-1)
-        entry_opposite = np.stack((tris[:, 2], tris[:, 0], tris[:, 1]), axis=1).reshape(-1)
-        entry_tri = np.repeat(np.arange(tri_count, dtype=np.int32), 3)
-        entry_slot = np.tile(np.arange(3, dtype=np.int32), tri_count)
+        entry_v0 = tris.reshape(-1)
+        entry_v1 = np.roll(tris, -1, axis=1).reshape(-1)
+        entry_opposite = np.roll(tris, 1, axis=1).reshape(-1)
+        keys = _undirected_edge_keys(entry_v0, entry_v1)
 
-        keys = np.stack((np.minimum(entry_v0, entry_v1), np.maximum(entry_v0, entry_v1)), axis=1)
-        _, first_entries, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        # Stable grouping preserves the incident faces' traversal order, including
+        # coincident faces and repeated slots of a degenerate triangle.
+        order = np.argsort(keys, kind="stable")
+        sorted_keys = keys[order]
+        starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
+        counts = np.diff(starts, append=len(order))
+        first = order[starts]
+        traversal = np.argsort(first)
+        edge_ids = np.empty(len(first), dtype=np.int32)
+        edge_ids[traversal] = np.arange(len(first), dtype=np.int32)
 
-        # np.unique returns keys sorted lexicographically. Remap to first-occurrence
-        # order so edge rows follow triangle traversal order.
-        first_order = np.argsort(first_entries, kind="stable")
-        edge_remap = np.empty(len(first_order), dtype=np.int32)
-        edge_remap[first_order] = np.arange(len(first_order), dtype=np.int32)
-        entry_edge = edge_remap[inverse]
+        tri_edge_indices = np.empty((tri_count, 3), dtype=np.int32)
+        tri_edge_indices.reshape(-1)[order] = np.repeat(edge_ids, counts)
 
-        edge_count = len(first_order)
-        edge_indices = np.full((edge_count, 4), -1, dtype=np.int32)
-        edge_tri_indices = np.full((edge_count, 2), -1, dtype=np.int32)
-        tri_edge_indices = np.full((tri_count, 3), -1, dtype=np.int32)
+        first = first[traversal]
+        edge_indices = np.full((len(first), 4), -1, dtype=np.int32)
+        edge_tri_indices = np.full((len(first), 2), -1, dtype=np.int32)
+        edge_indices[:, 0] = entry_opposite[first]
+        edge_indices[:, 2] = entry_v0[first]
+        edge_indices[:, 3] = entry_v1[first]
+        edge_tri_indices[:, 0] = tri_start + (first // 3).astype(np.int32)
 
-        fill_counts = np.zeros(edge_count, dtype=np.int32)
-        for entry_id, edge_ref in enumerate(entry_edge):
-            edge_id = int(edge_ref)
-            tri_edge_indices[entry_tri[entry_id], entry_slot[entry_id]] = edge_id
+        two_sided = counts > 1
+        second = order[starts[two_sided] + 1]
+        second_edges = edge_ids[two_sided]
+        edge_indices[second_edges, 1] = entry_opposite[second]
+        edge_tri_indices[second_edges, 1] = tri_start + (second // 3).astype(np.int32)
 
-            side = fill_counts[edge_id]
-            if side == 0:
-                edge_indices[edge_id, 0] = entry_opposite[entry_id]
-                edge_indices[edge_id, 2] = entry_v0[entry_id]
-                edge_indices[edge_id, 3] = entry_v1[entry_id]
-                edge_tri_indices[edge_id, 0] = tri_start + entry_tri[entry_id]
-            elif side == 1:
-                edge_indices[edge_id, 1] = entry_opposite[entry_id]
-                edge_tri_indices[edge_id, 1] = tri_start + entry_tri[entry_id]
-            else:
-                warnings.warn("Detected non-manifold edge", NewtonWarning, stacklevel=2)
-
-            fill_counts[edge_id] += 1
+        for _ in range(int(np.maximum(counts - 2, 0).sum())):
+            warnings.warn("Detected non-manifold edge", NewtonWarning, stacklevel=2)
 
         return edge_indices, edge_tri_indices, tri_edge_indices
 
@@ -547,31 +585,33 @@ class MeshAdjacency:
         if edge_count == 0 or tri_count == 0:
             return edge_tri_indices, tri_edge_indices
 
-        edges = edge_indices.astype(np.int64, copy=False)
-        tris = tri_indices.astype(np.int64, copy=False)
-
-        # Encode each undirected vertex pair as one key (min * stride + max) so edges and
-        # triangle sides can be matched with a single vectorized searchsorted.
-        stride = max(int(edges[:, 2:4].max()), int(tris.max())) + 1
-        edge_key = np.minimum(edges[:, 2], edges[:, 3]) * stride + np.maximum(edges[:, 2], edges[:, 3])
-
-        # Triangle local slots: slot k spans verts (k, k+1); the opposite vertex is (k+2).
-        nxt = np.roll(tris, -1, axis=1)
-        slot_key = np.minimum(tris, nxt) * stride + np.maximum(tris, nxt)  # (tri_count, 3)
-        slot_opp = np.roll(tris, -2, axis=1)  # (tri_count, 3)
-
-        # Map each slot key to its edge id; -1 where the pair is not a registered edge.
-        order = np.argsort(edge_key, kind="stable")
-        pos = np.clip(np.searchsorted(edge_key[order], slot_key), 0, edge_count - 1)
-        cand = order[pos]  # (tri_count, 3)
-        found = edge_key[cand] == slot_key
+        # Triangle local slots span vertices (k, k + 1), opposite vertex k + 2.
+        nxt = np.roll(tri_indices, -1, axis=1)
+        slot_opp = np.roll(tri_indices, -2, axis=1)
+        band_matches = None
+        if 1024 <= edge_count < (1 << 31) and 1024 <= tri_count < (1 << 31):
+            band_matches = _find_edges_in_bands(edge_indices, tri_indices, nxt)
+        if band_matches is None:
+            # Encode each undirected pair as one signed key for a sorted lookup.
+            edge_min = np.minimum(edge_indices[:, 2], edge_indices[:, 3]).astype(np.int64)
+            edge_max = np.maximum(edge_indices[:, 2], edge_indices[:, 3])
+            stride = max(int(edge_max.max()), int(tri_indices.max())) + 1
+            edge_key = edge_min * stride + edge_max
+            slot_min = np.minimum(tri_indices, nxt).astype(np.int64)
+            slot_key = slot_min * stride + np.maximum(tri_indices, nxt)
+            order = np.argsort(edge_key, kind="stable")
+            pos = np.clip(np.searchsorted(edge_key[order], slot_key), 0, edge_count - 1)
+            cand = order[pos]
+            found = edge_key[cand] == slot_key
+        else:
+            cand, found = band_matches
 
         # Link a slot to its candidate only if the opposite vertex matches a stored opposite
         # (o0 -> side 0, o1 -> side 1). Coincident or duplicated faces can match one side more
         # than once, so each side resolves to the first matching triangle in traversal order,
         # never reusing the triangle that holds side 0, as _compute_edge_adjacency does.
-        match0 = found & (slot_opp == edges[cand, 0])
-        match1 = found & (slot_opp == edges[cand, 1])
+        match0 = found & (slot_opp == edge_indices[cand, 0])
+        match1 = found & (slot_opp == edge_indices[cand, 1])
         tri_ids = np.broadcast_to(np.arange(tri_count, dtype=np.int32)[:, None], (tri_count, 3))
 
         # Reduce triangle ids directly: sorting every hit is unnecessary even when faces coincide.
@@ -939,13 +979,32 @@ def build_vertex_adjacency_with_warp(
     return values.numpy().copy(), offsets_np
 
 
-def _longitude_directions(num_longitudes: int) -> list[tuple[float, float]]:
-    """Compute the unit circle directions shared by all latitude rings, including the UV seam."""
-    directions = []
-    for j in range(num_longitudes + 1):
-        phi = j * 2 * np.pi / num_longitudes
-        directions.append((np.cos(phi), np.sin(phi)))
-    return directions
+def _uv_sphere_grid(
+    num_latitudes: int, num_longitudes: int, reverse_winding: bool, compute_uvs: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Build unit directions, triangles and optional UVs with both vertices at the seam."""
+    theta = np.array([i * np.pi / num_latitudes for i in range(num_latitudes + 1)])[:, None]
+    phi = np.array([j * 2 * np.pi / num_longitudes for j in range(num_longitudes + 1)])
+    height, width = len(theta), len(phi)
+    directions = np.empty((height, width, 3), dtype=np.float64)
+    sin_theta = np.sin(theta)
+    directions[..., 0] = np.cos(phi) * sin_theta
+    directions[..., 1] = np.cos(theta)
+    directions[..., 2] = np.sin(phi) * sin_theta
+
+    uvs = None
+    if compute_uvs:
+        uvs = np.empty((height, width, 2), dtype=np.float32)
+        uvs[..., 0] = np.arange(width) / num_longitudes
+        uvs[..., 1] = np.arange(height)[:, None] / num_latitudes
+        uvs = uvs.reshape(-1, 2)
+
+    grid = np.arange(height * width, dtype=np.uint32).reshape(height, width)
+    offsets = np.array([[0, 1, width], [width, 1, width + 1]], dtype=np.uint32)
+    if reverse_winding:
+        offsets = offsets[:, [0, 2, 1]]
+    indices = grid[:-1, :-1, None] + offsets.ravel()
+    return directions.reshape(-1, 3), indices.ravel(), uvs
 
 
 def create_mesh_sphere(
@@ -958,44 +1017,9 @@ def create_mesh_sphere(
     compute_uvs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Create sphere geometry data with optional normals and UVs."""
-    positions = []
-    normals = [] if compute_normals else None
-    uvs = [] if compute_uvs else None
-    indices = []
-
-    directions = _longitude_directions(num_longitudes)
-    for i in range(num_latitudes + 1):
-        theta = i * np.pi / num_latitudes
-        sin_theta = np.sin(theta)
-        cos_theta = np.cos(theta)
-
-        for j, (cos_phi, sin_phi) in enumerate(directions):
-            x = cos_phi * sin_theta
-            y = cos_theta
-            z = sin_phi * sin_theta
-            positions.append([x * radius, y * radius, z * radius])
-            if compute_normals:
-                normals.append([x, y, z])
-            if compute_uvs:
-                u = float(j) / num_longitudes
-                v = float(i) / num_latitudes
-                uvs.append([u, v])
-
-    for i in range(num_latitudes):
-        for j in range(num_longitudes):
-            first = i * (num_longitudes + 1) + j
-            second = first + num_longitudes + 1
-            if reverse_winding:
-                indices.extend([first, second, first + 1, second, second + 1, first + 1])
-            else:
-                indices.extend([first, first + 1, second, second, first + 1, second + 1])
-
-    return (
-        np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
-        None if normals is None else np.asarray(normals, dtype=np.float32),
-        None if uvs is None else np.asarray(uvs, dtype=np.float32),
-    )
+    directions, indices, uvs = _uv_sphere_grid(num_latitudes, num_longitudes, reverse_winding, compute_uvs)
+    normals = directions.astype(np.float32) if compute_normals else None
+    return (directions * radius).astype(np.float32), indices, normals, uvs
 
 
 def create_mesh_ellipsoid(
@@ -1010,55 +1034,15 @@ def create_mesh_ellipsoid(
     compute_uvs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Create ellipsoid geometry data with optional normals and UVs."""
-    positions = []
-    normals = [] if compute_normals else None
-    uvs = [] if compute_uvs else None
-    indices = []
-
-    directions = _longitude_directions(num_longitudes)
-    for i in range(num_latitudes + 1):
-        theta = i * np.pi / num_latitudes
-        sin_theta = np.sin(theta)
-        cos_theta = np.cos(theta)
-        for j, (cos_phi, sin_phi) in enumerate(directions):
-            ux = cos_phi * sin_theta
-            uy = cos_theta
-            uz = sin_phi * sin_theta
-            px = ux * rx
-            py = uy * ry
-            pz = uz * rz
-            positions.append([px, py, pz])
-
-            if compute_normals:
-                nx = ux / rx
-                ny = uy / ry
-                nz = uz / rz
-                n_len = np.sqrt(nx * nx + ny * ny + nz * nz)
-                if n_len > 1e-10:
-                    nx /= n_len
-                    ny /= n_len
-                    nz /= n_len
-                normals.append([nx, ny, nz])
-            if compute_uvs:
-                u = float(j) / num_longitudes
-                v = float(i) / num_latitudes
-                uvs.append([u, v])
-
-    for i in range(num_latitudes):
-        for j in range(num_longitudes):
-            first = i * (num_longitudes + 1) + j
-            second = first + num_longitudes + 1
-            if reverse_winding:
-                indices.extend([first, second, first + 1, second, second + 1, first + 1])
-            else:
-                indices.extend([first, first + 1, second, second, first + 1, second + 1])
-
-    return (
-        np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
-        None if normals is None else np.asarray(normals, dtype=np.float32),
-        None if uvs is None else np.asarray(uvs, dtype=np.float32),
-    )
+    directions, indices, uvs = _uv_sphere_grid(num_latitudes, num_longitudes, reverse_winding, compute_uvs)
+    radii = np.array([rx, ry, rz], dtype=np.float64)
+    normals = None
+    if compute_normals:
+        normals = directions / radii
+        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+        np.divide(normals, lengths, out=normals, where=lengths > 1e-10)
+        normals = normals.astype(np.float32)
+    return (directions * radii).astype(np.float32), indices, normals, uvs
 
 
 def _normalize_color(color) -> tuple[float, float, float] | None:
@@ -1441,9 +1425,8 @@ def load_meshes_from_file(
             mesh_uvs=None,
             mesh_texture=None,
         ):
-            used = np.unique(face_indices.flatten())
-            remap = {int(old): i for i, old in enumerate(used)}
-            remapped_faces = np.vectorize(remap.get)(face_indices).astype(np.int32)
+            used, inverse = np.unique(face_indices.ravel(), return_inverse=True)
+            remapped_faces = inverse.reshape(face_indices.shape).astype(np.int32, copy=False)
 
             sub_vertices = mesh_vertices[used]
             sub_normals = mesh_normals[used] if mesh_normals is not None else None
@@ -1461,7 +1444,7 @@ def load_meshes_from_file(
             meshes.append(
                 Mesh(
                     sub_vertices,
-                    remapped_faces.flatten(),
+                    remapped_faces.ravel(),
                     normals=sub_normals,
                     uvs=sub_uvs,
                     compute_inertia=compute_inertia,
@@ -1532,44 +1515,35 @@ def load_meshes_from_file(
                 )
             continue
 
-        # Handle per-face color visuals (common for DAE via ColorVisuals)
+        # Prefer per-face colors, falling back to the mean of each face's vertex colors.
+        face_rgb = None
         face_colors = getattr(tri_mesh.visual, "face_colors", None) if hasattr(tri_mesh, "visual") else None
         if face_colors is not None:
             face_colors = np.array(face_colors, dtype=np.float32)
             if face_colors.shape[0] == faces.shape[0]:
-                # Normalize to 0..1 rgb
                 if np.max(face_colors) > 1.0:
                     face_colors = face_colors / 255.0
-                rgb = face_colors[:, :3]
-                # quantize to avoid tiny float differences
-                rgb = np.round(rgb, 4)
-                unique_colors, inverse = np.unique(rgb, axis=0, return_inverse=True)
-                for color_idx, mat_color in enumerate(unique_colors):
-                    mat_faces = faces[inverse == color_idx]
-                    add_mesh_from_faces(
-                        mat_faces,
-                        mat_color=(float(mat_color[0]), float(mat_color[1]), float(mat_color[2])),
-                        mesh_vertices=vertices,
-                        mesh_normals=normals,
-                        mesh_uvs=uvs,
-                        mesh_texture=texture,
-                    )
-                continue
+                face_rgb = face_colors[:, :3]
 
-        # Handle per-vertex colors by computing face colors
-        vertex_colors = getattr(tri_mesh.visual, "vertex_colors", None) if hasattr(tri_mesh, "visual") else None
-        if vertex_colors is not None:
-            vertex_colors = np.array(vertex_colors, dtype=np.float32)
-            if np.max(vertex_colors) > 1.0:
-                vertex_colors = vertex_colors / 255.0
-            rgb = vertex_colors[:, :3]
-            face_rgb = rgb[faces].mean(axis=1)
+        if face_rgb is None:
+            vertex_colors = getattr(tri_mesh.visual, "vertex_colors", None) if hasattr(tri_mesh, "visual") else None
+            if vertex_colors is not None:
+                vertex_colors = np.array(vertex_colors, dtype=np.float32)
+                if np.max(vertex_colors) > 1.0:
+                    vertex_colors = vertex_colors / 255.0
+                face_rgb = vertex_colors[:, :3][faces].mean(axis=1)
+
+        if face_rgb is not None:
+            # Sort once by quantized RGB, preserving face order within each color.
             face_rgb = np.round(face_rgb, 4)
-            unique_colors, inverse = np.unique(face_rgb, axis=0, return_inverse=True)
-            for color_idx, mat_color in enumerate(unique_colors):
-                mat_faces = faces[inverse == color_idx]
+            red, green, blue = face_rgb.T
+            order = np.lexsort((blue, green, red))
+            sorted_rgb = face_rgb[order]
+            changes = np.flatnonzero(np.any(sorted_rgb[1:] != sorted_rgb[:-1], axis=1)) + 1
+            for group in np.split(order, changes):
+                mat_color = face_rgb[group[0]]
                 add_mesh_from_faces(
-                    mat_faces,
+                    faces[group],
                     mat_color=(float(mat_color[0]), float(mat_color[1]), float(mat_color[2])),
                     mesh_vertices=vertices,
                     mesh_normals=normals,
@@ -1619,11 +1593,6 @@ def create_mesh_capsule(
     compute_uvs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Create a closed capsule with shared equator rings and single pole vertices."""
-    positions = []
-    normals = [] if compute_normals else None
-    uvs = [] if compute_uvs else None
-    indices = []
-
     if up_axis not in (0, 1, 2):
         raise ValueError("up_axis must be between 0 and 2")
     if segments < 3:
@@ -1631,55 +1600,54 @@ def create_mesh_capsule(
     if radius < 0.0 or half_height < 0.0:
         raise ValueError("radius and half_height must be nonnegative")
 
-    x_dir, y_dir, z_dir = ((1, 2, 0), (0, 1, 2), (2, 0, 1))[up_axis]
+    # Share the equator when the cylinder has zero height.
+    cap_segments = segments // 2
+    theta = np.array([i * np.pi / (2 * cap_segments) for i in range(1, cap_segments)])
+    phi = np.array([j * 2 * np.pi / segments for j in range(segments)])
+    equators = 2 if half_height > 0.0 else 1
+    sin_theta, cos_theta = np.sin(theta), np.cos(theta)
+    radii = np.concatenate((sin_theta, np.ones(equators), cos_theta))
+    heights = np.concatenate((cos_theta, np.zeros(equators), -sin_theta))
 
-    def add_vertex(x: float, y: float, z: float, offset: float) -> None:
-        normal = np.array((x, y, z), dtype=np.float32)[[x_dir, y_dir, z_dir]]
-        pos = radius * normal
-        pos[up_axis] += offset
-        positions.append(pos.tolist())
-        if compute_normals:
-            normals.append(normal.tolist())
-        if compute_uvs:
-            # Preserve the existing seam-free projected UV convention.
-            uvs.append([y * 0.5 + 0.5, z * 0.5 + 0.5])
+    bottom = 1 + len(radii) * len(phi)
+    directions = np.empty((bottom + 1, 3), dtype=np.float64)
+    directions[0] = (0.0, 1.0, 0.0)
+    directions[bottom] = (0.0, -1.0, 0.0)
+    rings = directions[1:bottom].reshape(-1, segments, 3)
+    rings[..., 0] = radii[:, None] * np.sin(phi)
+    rings[..., 1] = heights[:, None]
+    rings[..., 2] = radii[:, None] * np.cos(phi)
 
-    add_vertex(0.0, 1.0, 0.0, half_height)
-    cap_segments = max(1, segments // 2)
-    profile = []
-    for i in range(1, cap_segments):
-        theta = i * np.pi / (2 * cap_segments)
-        profile.append((np.sin(theta), np.cos(theta), half_height))
-    profile.append((1.0, 0.0, half_height))
-    if half_height > 0.0:
-        profile.append((1.0, 0.0, -half_height))
-    for i in range(1, cap_segments):
-        theta = i * np.pi / (2 * cap_segments)
-        profile.append((np.cos(theta), -np.sin(theta), -half_height))
-    for ring_radius, y, offset in profile:
-        for j in range(segments):
-            phi = j * 2 * np.pi / segments
-            add_vertex(ring_radius * np.sin(phi), y, ring_radius * np.cos(phi), offset)
-    bottom = len(positions)
-    add_vertex(0.0, -1.0, 0.0, -half_height)
+    # Project UVs before permuting axes. Positions use the rounded normal.
+    uvs = (directions[:, 1:] * 0.5 + 0.5).astype(np.float32) if compute_uvs else None
+    axes = ((1, 2, 0), (0, 1, 2), (2, 0, 1))[up_axis]
+    normals = np.ascontiguousarray(directions[:, axes], dtype=np.float32)
+    positions = radius * normals
+    split = 1 + cap_segments * segments
+    # Match scalar addition, including NumPy 1.x promotion of Python floats.
+    offsets = np.empty(bottom + 1, dtype=np.result_type(positions[0, up_axis], half_height))
+    offsets[:split] = half_height
+    offsets[split:] = -half_height
+    positions[:, up_axis] += offsets
 
-    for j in range(segments):
-        next_j = (j + 1) % segments
-        indices.extend((0, 1 + j, 1 + next_j))
-        for ring in range(len(profile) - 1):
-            upper = 1 + ring * segments
-            lower = upper + segments
-            indices.extend((upper + j, lower + j, upper + next_j))
-            indices.extend((lower + j, lower + next_j, upper + next_j))
-        last = 1 + (len(profile) - 1) * segments
-        indices.extend((last + j, bottom, last + next_j))
+    # Each longitude runs from pole to pole, closing onto the first at the seam.
+    current = np.arange(1, bottom, dtype=np.uint32).reshape(-1, segments).T
+    following = np.empty_like(current)
+    following[:-1] = current[1:]
+    following[-1] = current[0]
+    triangles = np.empty((segments, 2 * len(radii), 3), dtype=np.uint32)
+    triangles[:, 0, 0] = 0
+    triangles[:, 0, 1] = current[:, 0]
+    triangles[:, 0, 2] = following[:, 0]
+    triangles[:, 1::2, 0] = current
+    triangles[:, 1:-1:2, 1] = current[:, 1:]
+    triangles[:, -1, 1] = bottom
+    triangles[:, 1::2, 2] = following
+    triangles[:, 2::2, 0] = current[:, 1:]
+    triangles[:, 2::2, 1] = following[:, 1:]
+    triangles[:, 2::2, 2] = following[:, :-1]
 
-    return (
-        np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
-        None if normals is None else np.asarray(normals, dtype=np.float32),
-        None if uvs is None else np.asarray(uvs, dtype=np.float32),
-    )
+    return positions.astype(np.float32, copy=False), triangles.ravel(), normals if compute_normals else None, uvs
 
 
 def create_mesh_cone(
@@ -2333,27 +2301,30 @@ def validate_triangle_mesh(
     shortest_alt = 2.0 * area / np.maximum(longest, eps)
     aspect = longest / np.maximum(shortest_alt, eps)
 
-    def _ang(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-        an = np.maximum(np.linalg.norm(a, axis=1), eps)
-        bn = np.maximum(np.linalg.norm(b, axis=1), eps)
-        cos = np.einsum("ij,ij->i", a, b) / (an * bn)
-        return np.degrees(np.arccos(np.clip(cos, -1.0, 1.0)))
-
-    min_angle_arr = np.minimum(_ang(e01, -e20), np.minimum(_ang(-e01, e12), _ang(-e12, e20)))
+    # The smallest angle has the largest cosine. Reuse the edge lengths and
+    # evaluate arccos once per triangle.
+    len01 = np.maximum(len01, eps)
+    len12 = np.maximum(len12, eps)
+    len20 = np.maximum(len20, eps)
+    cos0 = np.einsum("ij,ij->i", e01, -e20) / (len01 * len20)
+    cos1 = np.einsum("ij,ij->i", -e01, e12) / (len01 * len12)
+    cos2 = np.einsum("ij,ij->i", -e12, e20) / (len12 * len20)
+    max_cos = np.maximum(cos0, np.maximum(cos1, cos2))
+    min_angle_arr = np.degrees(np.arccos(np.clip(max_cos, -1.0, 1.0)))
 
     issues: list[str] = []
 
-    n_degen = int(np.sum(area < min_area))
+    n_degen = np.count_nonzero(area < min_area)
     if n_degen > 0:
         issues.append(f"{n_degen} triangle(s) with area < {min_area} m\u00b2")
 
-    n_sliver = int(np.sum(aspect > max_aspect_ratio))
+    n_sliver = np.count_nonzero(aspect > max_aspect_ratio)
     if n_sliver > 0:
         issues.append(
             f"{n_sliver} sliver triangle(s) with aspect ratio > {max_aspect_ratio} (worst: {float(aspect.max()):.1f})"
         )
 
-    n_small_angle = int(np.sum(min_angle_arr < min_angle_deg))
+    n_small_angle = np.count_nonzero(min_angle_arr < min_angle_deg)
     if n_small_angle > 0:
         issues.append(
             f"{n_small_angle} triangle(s) with minimum angle < {min_angle_deg}\u00b0"
@@ -2436,24 +2407,22 @@ def validate_tet_mesh(
     v2 = vertices[indices[:, 2]]
     v3 = vertices[indices[:, 3]]
 
-    d1 = v1 - v0
-    d2 = v2 - v0
-    d3 = v3 - v0
-    vol = np.einsum("ij,ij->i", d1, np.cross(d2, d3)) / 6.0
-
-    issues: list[str] = []
-
-    n_inverted = int(np.sum(vol < 0))
-    if n_inverted > 0:
-        issues.append(f"{n_inverted}/{n_tets} inverted tetrahedron(s) (negative volume)")
-
-    n_degen = int(np.sum(np.abs(vol) < min_volume))
-    if n_degen > 0:
-        issues.append(f"{n_degen}/{n_tets} tetrahedron(s) with volume < {min_volume} m\u00b3")
-
     e01 = v1 - v0
     e02 = v2 - v0
     e03 = v3 - v0
+    vol = np.einsum("ij,ij->i", e01, np.cross(e02, e03)) / 6.0
+
+    issues: list[str] = []
+
+    n_inverted = np.count_nonzero(vol < 0)
+    if n_inverted > 0:
+        issues.append(f"{n_inverted}/{n_tets} inverted tetrahedron(s) (negative volume)")
+
+    abs_vol = np.abs(vol)
+    n_degen = np.count_nonzero(abs_vol < min_volume)
+    if n_degen > 0:
+        issues.append(f"{n_degen}/{n_tets} tetrahedron(s) with volume < {min_volume} m\u00b3")
+
     e12 = v2 - v1
     e13 = v3 - v1
     e23 = v3 - v2
@@ -2466,18 +2435,20 @@ def validate_tet_mesh(
         + np.sum(e23**2, axis=1)
     )
     eps = 1e-30
-    abs_vol = np.abs(vol)
     eta = 12.0 * np.cbrt(3.0 * abs_vol) ** 2 / np.maximum(l_sq_sum, eps)
-    n_sliver = int(np.sum(eta < min_eta))
+    n_sliver = np.count_nonzero(eta < min_eta)
     if n_sliver > 0:
         issues.append(
             f"{n_sliver}/{n_tets} sliver tetrahedron(s) (shape quality eta < {min_eta}; worst: {float(eta.min()):.4f})"
         )
 
     face_combos = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)]
-    all_faces = np.concatenate([np.sort(indices[:, combo], axis=1) for combo in face_combos])
-    _, counts = np.unique(all_faces, axis=0, return_counts=True)
-    n_nonmanifold = int(np.sum(counts > 2))
+    # Sort each tet once. Its four subfaces are then already canonical.
+    ordered = np.sort(indices, axis=1)
+    all_faces = np.ascontiguousarray(ordered[:, face_combos])
+    face = np.dtype((np.void, 3 * all_faces.dtype.itemsize))
+    _, counts = np.unique(all_faces.view(face), return_counts=True)
+    n_nonmanifold = np.count_nonzero(counts > 2)
     if n_nonmanifold > 0:
         issues.append(f"{n_nonmanifold} non-manifold face(s) shared by more than 2 tetrahedra")
 

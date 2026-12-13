@@ -26,7 +26,7 @@ import warp as wp
 from newton import JointType
 from newton._src.sim.model import Model
 
-from ..utils.selection import get_name_from_label, match_labels
+from ..utils.selection import _ragged_arange, get_name_from_label, match_labels
 from .utils import _validate_array
 
 
@@ -170,11 +170,11 @@ def select_joints(
         # twice would duplicate every one of its joints in the output.
         selected_arts = sorted(dict.fromkeys(matched_arts))
 
-    robot_joints_by_art: dict[int, list[int]] = {art: [] for art in selected_arts}
     if joints is None:
-        for art in selected_arts:
-            robot_joints_by_art[art] = np.arange(art_start[art], art_end[art]).tolist()
+        starts = art_start[selected_arts]
+        _, robot_joints = _ragged_arange(starts, art_end[selected_arts] - starts)
     else:
+        robot_joints_by_art: dict[int, list[int]] = {art: [] for art in selected_arts}
         joint_to_art = model.joint_articulation.numpy()
         selected_arts_set = set(selected_arts)
         # Match against leaf names, not full labels, so a pattern like "shoulder"
@@ -184,41 +184,27 @@ def select_joints(
             for art, j in _resolve_joint_entry(entry, joint_names, joint_to_art, selected_arts_set):
                 robot_joints_by_art[art].append(j)
 
-    q_start_chunks: list[np.ndarray] = []
-    qd_start_chunks: list[np.ndarray] = []
-    for art in selected_arts:
-        # A joint named twice — repeated in ``joints``, or matched by both an
-        # index and a label — would otherwise be controlled twice, aliasing two
-        # controlled slots onto one simulation DOF. Order is preserved.
-        robot_joints = np.asarray(list(dict.fromkeys(robot_joints_by_art[art])), dtype=np.int64)
-        # A joint with zero coordinates and zero DOFs (Fixed) has no starting
-        # index of its own: q_start/qd_start alias the next joint's, or run
-        # past the end of the model's arrays entirely if it is the last
-        # joint. q_start/qd_start carry a trailing sentinel (length
-        # joint_count + 1), so q_start[j + 1] - q_start[j] is that joint's
-        # coordinate count without a separate end array.
-        coord_count = q_start[robot_joints + 1] - q_start[robot_joints]
-        dof_count = qd_start[robot_joints + 1] - qd_start[robot_joints]
-        if joints is None:
-            # Only the default is narrowed to what the controller can actually
-            # use; a joint named explicitly is left in even if not 1x1, so the
-            # controller raises instead of the joint silently disappearing.
-            eligible = (coord_count == 1) & (dof_count == 1)
-        else:
-            eligible = (coord_count > 0) & (dof_count > 0)
-        robot_joints = robot_joints[eligible]
-        if robot_joints.size == 0:
-            continue
-        q_start_chunks.append(q_start[robot_joints])
-        qd_start_chunks.append(qd_start[robot_joints])
+        # Deduplicate within each robot in the user's order.
+        robot_joints = np.asarray(
+            [j for art in selected_arts for j in dict.fromkeys(robot_joints_by_art[art])], dtype=np.int64
+        )
 
-    if not q_start_chunks:
+    # Fixed joints have no coordinates or DOFs. Leave explicitly named multi-DOF
+    # joints for the caller to diagnose instead of silently skipping them.
+    coord_count = q_start[robot_joints + 1] - q_start[robot_joints]
+    dof_count = qd_start[robot_joints + 1] - qd_start[robot_joints]
+    if joints is None:
+        eligible = (coord_count == 1) & (dof_count == 1)
+    else:
+        eligible = (coord_count > 0) & (dof_count > 0)
+    robot_joints = robot_joints[eligible]
+    if robot_joints.size == 0:
         raise ValueError("selection resolved to zero controlled joints.")
 
     device = model.device
     return JointSelection(
-        q_start=wp.array(np.concatenate(q_start_chunks), dtype=wp.int32, device=device),
-        qd_start=wp.array(np.concatenate(qd_start_chunks), dtype=wp.int32, device=device),
+        q_start=wp.array(q_start[robot_joints], dtype=wp.int32, device=device),
+        qd_start=wp.array(qd_start[robot_joints], dtype=wp.int32, device=device),
     )
 
 
@@ -338,8 +324,10 @@ def resolve_joint_selection(
             f"cannot map to the same simulation DOF."
         )
 
-    owning_joint = np.searchsorted(model.joint_q_start.numpy(), q_idx_np, side="right") - 1
-    owning_joint_qd = np.searchsorted(model.joint_qd_start.numpy(), qd_idx_np, side="right") - 1
+    q_start = model.joint_q_start.numpy()
+    qd_start = model.joint_qd_start.numpy()
+    owning_joint = np.searchsorted(q_start, q_idx_np, side="right") - 1
+    owning_joint_qd = np.searchsorted(qd_start, qd_idx_np, side="right") - 1
     if not np.array_equal(owning_joint, owning_joint_qd):
         mismatched = int(np.flatnonzero(owning_joint != owning_joint_qd)[0])
         raise ValueError(
@@ -351,17 +339,12 @@ def resolve_joint_selection(
 
     # A joint is controllable when its DOF maps to exactly one Jacobian
     # column, i.e. it spans exactly one coordinate and one DOF.
-    joint_type_np = model.joint_type.numpy()
-    coord_span = np.diff(model.joint_q_start.numpy())[owning_joint]
-    dof_span = np.diff(model.joint_qd_start.numpy())[owning_joint]
-    unsupported = sorted(
-        {
-            (int(j), JointType(joint_type_np[j]).name)
-            for j, coords, dofs in zip(owning_joint, coord_span, dof_span, strict=True)
-            if coords != 1 or dofs != 1
-        }
-    )
-    if unsupported:
+    coord_span = np.diff(q_start)[owning_joint]
+    dof_span = np.diff(qd_start)[owning_joint]
+    unsupported_joints = owning_joint[(coord_span != 1) | (dof_span != 1)]
+    if unsupported_joints.size:
+        joint_type_np = model.joint_type.numpy()
+        unsupported = [(int(j), JointType(joint_type_np[j]).name) for j in np.unique(unsupported_joints)]
         raise ValueError(
             f"{controller_name} only supports controlling joints that span a single coordinate and a "
             f"single DOF; joint_selection addresses unsupported joints: {unsupported}"

@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import operator
 import warnings
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from enum import IntEnum
@@ -230,6 +230,27 @@ def _copy_variant_shape_bounds_kernel(
     if variant_shape >= 0:
         bounds[shape, 0] = variant_bounds[variant_shape, 0]
         bounds[shape, 1] = variant_bounds[variant_shape, 1]
+
+
+def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group the rows that hold equal values in every column.
+
+    Args:
+        *columns: One-dimensional arrays of equal length, one entry per row.
+
+    Returns:
+        The index of the first row of each group, shape [group_count], and the
+        group of each row, shape [row_count].
+    """
+    order = np.lexsort(columns)
+    starts_group = np.zeros(len(order), dtype=bool)
+    starts_group[:1] = True
+    for column in columns:
+        sorted_column = column[order]
+        starts_group[1:] |= sorted_column[1:] != sorted_column[:-1]
+    groups = np.empty(len(order), dtype=np.intp)
+    groups[order] = np.cumsum(starts_group) - 1
+    return order[starts_group], groups
 
 
 def _pack_shape_pair_codes(shape_a: np.ndarray, shape_b: np.ndarray) -> np.ndarray:
@@ -2015,6 +2036,7 @@ class Model:
         self.custom_frequency_label_attributes: dict[str, str] = {}
         """Attribute keys containing labels for custom-frequency rows."""
 
+        self._empty_assignments = {}
         self.attribute_specs: dict[str, Model.AttributeSpec] = dict(Model._CORE_ATTRIBUTE_SPECS)
         """Semantic metadata keyed by built-in or custom attribute name.
 
@@ -2231,6 +2253,51 @@ class Model:
             spec = self._attribute_spec(name)
             if spec is not None and (include_deprecated or not spec.deprecated):
                 yield name, spec
+
+    def _iter_assigned_attribute_specs(
+        self, assignment: Model.AttributeAssignment, *, include_names: Collection[str] = ()
+    ) -> Iterator[tuple[str, Model.AttributeSpec]]:
+        """Resolve metadata only for attributes needed by the destination."""
+        # Only non-model destinations request this subset. Resolve legacy
+        # overrides and frequencies after filtering out the model-only entries.
+        specs = self.attribute_specs
+        overrides = self.attribute_assignment
+        if assignment != Model.AttributeAssignment.MODEL:
+            previous = self._empty_assignments.get(assignment) if not include_names else None
+            if previous is not None:
+                old_specs, old_owners = previous
+                if (
+                    len(old_specs) == len(specs)
+                    and len(old_owners) == len(overrides)
+                    and all(map(operator.is_, old_specs, specs.values()))
+                    and all(map(operator.is_, old_owners, overrides.values()))
+                ):
+                    return
+                self._empty_assignments.pop(assignment, None)
+            candidates = {name for name, spec in specs.items() if spec.assignment == assignment}
+            candidates.update(name for name, owner in overrides.items() if owner == assignment)
+            candidates.update(include_names)
+            if not candidates:
+                # When no entry matches, keys and order cannot affect the result. Track
+                # the identities of immutable values so direct registry edits are visible.
+                if all(type(spec) is Model.AttributeSpec for spec in specs.values()) and all(
+                    type(owner) in (int, Model.AttributeAssignment) for owner in overrides.values()
+                ):
+                    self._empty_assignments[assignment] = tuple(specs.values()), tuple(overrides.values())
+                return
+        else:
+            candidates = specs.keys() | self.attribute_frequency.keys()
+
+        # Preserve registry order, including frequency-only legacy registrations.
+        names = [name for name in specs if name in candidates]
+        names.extend(name for name in self.attribute_frequency if name in candidates and name not in specs)
+        for name in names:
+            resolved = self._attribute_spec(name)
+            if resolved is None or resolved.deprecated:
+                continue
+            owner = Model.AttributeAssignment.MODEL if resolved.assignment is None else resolved.assignment
+            if owner == assignment or name in include_names:
+                yield name, resolved
 
     def _set_attribute_spec(self, name: str, spec: Model.AttributeSpec) -> None:
         """Register unified metadata and update the legacy compatibility maps."""
@@ -2996,8 +3063,9 @@ class Model:
         )
         c._attribute_frequency = {
             name: spec.frequency
-            for name, spec in self._iter_attribute_specs()
-            if spec.assignment == Model.AttributeAssignment.CONTROL or name in vars(c)
+            for name, spec in self._iter_assigned_attribute_specs(
+                Model.AttributeAssignment.CONTROL, include_names=vars(c)
+            )
         }
         return c
 
@@ -3316,11 +3384,7 @@ class Model:
             requires_grad: Whether cloned arrays should have requires_grad enabled
             clone_arrays: Whether to clone wp.arrays (True) or use references (False)
         """
-        for full_name, spec in self._iter_attribute_specs():
-            attribute_assignment = Model.AttributeAssignment.MODEL if spec.assignment is None else spec.assignment
-            if attribute_assignment != assignment:
-                continue
-
+        for full_name, _spec in self._iter_assigned_attribute_specs(assignment):
             # Parse namespace from full_name (format: "namespace:attr_name" or "attr_name")
             if ":" in full_name:
                 namespace, attr_name = full_name.split(":", 1)

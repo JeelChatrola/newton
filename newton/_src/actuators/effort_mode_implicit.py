@@ -258,7 +258,12 @@ def _build_coupled_solve_kernel(evaluate_force: wp.Function, clamp_chain: wp.Fun
             ff = wp.float64(feedforward[target_vel_indices[si]])
         return clamp_chain(evaluate_force(q_i, qd_i, tq, tqd, ff, params, si), q_i, qd_i, clamp_params, si)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    # One thread owns each group's scratch. Keep the indexed subtractions
+    # separately rounded on CUDA. Warp's deterministic scatter rewrite rejects
+    # the direct reads of those same entries during back-substitution.
+    @wp.kernel(
+        enable_backward=False, module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
+    )
     def solve(
         group_size: wp.array[wp.int32],
         group_art: wp.array[wp.int32],
@@ -390,7 +395,8 @@ def _build_coupled_solve_kernel(evaluate_force: wp.Function, clamp_chain: wp.Fun
                     jbuf[g, k, k] = piv
                 for i in range(k + 1, ng):
                     fac = jbuf[g, i, k] / piv
-                    for j in range(k, ng):
+                    # The eliminated column is never read again.
+                    for j in range(k + 1, ng):
                         jbuf[g, i, j] -= fac * jbuf[g, k, j]
                     rbuf[g, i] -= fac * rbuf[g, k]
             for kk in range(ng):
@@ -820,90 +826,55 @@ class _EffortModeImplicit:
         model = self._response.model
         dofs = vel_indices.numpy().astype(np.int64)
         joint_qd_start = model.joint_qd_start.numpy()
-        art_start = model.articulation_start.numpy()
-        art_end = model.articulation_end.numpy()
 
-        art_base = []
-        art_ndof = []
-        for a in range(model.articulation_count):
-            base = int(joint_qd_start[int(art_start[a])])
-            end = int(joint_qd_start[int(art_end[a])])
-            art_base.append(base)
-            art_ndof.append(end - base)
-
-        # DOF ranges are contiguous per articulation, so one sorted search maps them all.
-        base_arr = np.asarray(art_base, dtype=np.int64)
-        ndof_arr = np.asarray(art_ndof, dtype=np.int64)
-        order = np.argsort(base_arr)
-        found = order[np.clip(np.searchsorted(base_arr[order], dofs, side="right") - 1, 0, None)]
-        in_range = (np.searchsorted(base_arr[order], dofs, side="right") > 0) & (
-            dofs < base_arr[found] + ndof_arr[found]
-        )
+        art_base = self._response._art_dof_start.numpy().astype(np.int64)
+        art_limit = art_base + self._response._art_dof_counts_host
+        order = np.argsort(art_base)
+        position = np.searchsorted(art_base[order], dofs, side="right") - 1
+        found = order[position]
+        in_range = (position >= 0) & (dofs < art_limit[found])
         if not np.all(in_range):
             bad = int(dofs[~in_range][0])
             raise ValueError(f"Implicit actuation: DOF {bad} is not in an articulation")
 
         # q + h*qd needs one scalar coordinate per DOF; derive that from the
         # joint's layout rather than its type.
-        joint_type = model.joint_type.numpy()
-        joint_qd_start_all = model.joint_qd_start.numpy()
-        joint_q_start_all = model.joint_q_start.numpy()
-        dof_ok = np.zeros(int(model.joint_dof_count), dtype=bool)
-        joint_of_dof = np.zeros(int(model.joint_dof_count), dtype=np.int64)
-        for j, (qd_lo, qd_hi, q_lo, q_hi) in enumerate(
-            zip(
-                joint_qd_start_all[:-1],
-                joint_qd_start_all[1:],
-                joint_q_start_all[:-1],
-                joint_q_start_all[1:],
-                strict=True,
-            )
-        ):
-            joint_of_dof[qd_lo:qd_hi] = j
-            dof_ok[qd_lo:qd_hi] = (qd_hi - qd_lo) == (q_hi - q_lo)
-        bad_dofs = [int(d) for d in dofs if not dof_ok[int(d)]]
-        if bad_dofs:
-            bad = bad_dofs[0]
-            name = JointType(int(joint_type[joint_of_dof[bad]])).name
+        qd_counts = np.diff(joint_qd_start)
+        dof_ok = np.repeat(qd_counts == np.diff(model.joint_q_start.numpy()), qd_counts)
+        bad_dofs = dofs[~dof_ok[dofs]]
+        if bad_dofs.size:
+            bad = int(bad_dofs[0])
+            joint = np.searchsorted(joint_qd_start, bad, side="right") - 1
+            name = JointType(int(model.joint_type.numpy()[joint])).name
             raise ValueError(
                 f"Implicit actuation requires one position coordinate per DOF; DOF {bad} belongs to a {name} joint"
             )
 
-        groups: dict[int, list[tuple[int, int]]] = {}  # art -> [(slot, local_dof)]
-        for slot, (dof, a) in enumerate(zip(dofs, found, strict=True)):
-            groups.setdefault(int(a), []).append((slot, int(dof) - art_base[int(a)]))
-
-        arts = sorted(groups)
-        num_groups = len(arts)
-        max_ng = max(len(groups[a]) for a in arts)
+        counts = np.bincount(found)
+        art_id = np.flatnonzero(counts)
+        size = counts[art_id]
+        num_groups = len(art_id)
+        max_ng = int(max(size))
         device = self._device
 
-        size = np.zeros(num_groups, dtype=np.int32)
-        art_id = np.zeros(num_groups, dtype=np.int32)
+        # Pack each articulation's slots in their original order, with zero padding.
+        slot_local = dofs - art_base[found]
+        slot_order = np.argsort(found, kind="stable")
+        active = np.arange(max_ng) < size[:, None]
         slot = np.zeros((num_groups, max_ng), dtype=np.int32)
-        local = np.zeros((num_groups, max_ng), dtype=np.int32)
-        for gi, a in enumerate(arts):
-            size[gi] = len(groups[a])
-            art_id[gi] = a
-            for i, (s, ld) in enumerate(groups[a]):
-                slot[gi, i] = s
-                local[gi, i] = ld
+        local = np.zeros_like(slot)
+        slot[active] = slot_order
+        local[active] = slot_local[slot_order]
 
         self._group_size = wp.array(size, dtype=wp.int32, device=device)
         self._group_art = wp.array(art_id, dtype=wp.int32, device=device)
         self._group_slot = wp.array(slot, dtype=wp.int32, device=device)
         self._group_local = wp.array(local, dtype=wp.int32, device=device)
-        slot_art = np.zeros(self._num_actuators, dtype=np.int32)
-        slot_local = np.zeros(self._num_actuators, dtype=np.int32)
-        for a in arts:
-            for slot_idx, ld in groups[a]:
-                slot_art[slot_idx] = a
-                slot_local[slot_idx] = ld
-        self._slot_art = wp.array(slot_art, dtype=wp.int32, device=device)
+        self._slot_art = wp.array(found, dtype=wp.int32, device=device)
         self._slot_local = wp.array(slot_local, dtype=wp.int32, device=device)
         self._slot_response = wp.zeros(self._num_actuators, dtype=float, device=device)
         self._num_groups = num_groups
-        self._art_base = wp.array(np.asarray(art_base, dtype=np.int32), dtype=wp.int32, device=device)
+        self._art_base = self._response._art_dof_start
         self._bias_velocity = wp.zeros(self._num_actuators, dtype=wp.float64, device=device)
         self._joint_dof_count = int(model.joint_dof_count)
 

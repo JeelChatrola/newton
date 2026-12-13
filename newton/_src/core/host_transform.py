@@ -77,6 +77,13 @@ def transform_from_array(value: Any) -> wp.transform:
     return wp.transform.from_buffer(values)
 
 
+def transform_copy(value: Any) -> wp.transform:
+    """Coerce a transform-like value into a new, independently owned float32 transform."""
+    if type(value) is wp.transform:
+        return wp.transform.from_buffer_copy(value)
+    return wp.transform(*value)
+
+
 def transform_inverse(transform: wp.transform) -> wp.transform:
     """Return the inverse without resolving a Warp overload at Python scope."""
     result = wp.transform()

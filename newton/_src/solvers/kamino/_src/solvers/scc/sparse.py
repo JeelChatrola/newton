@@ -93,6 +93,7 @@ int32 = wp.int32
 
 
 _CONTACT_PAIR_SORT_MIN_CAPACITY = 4096
+_CONTACT_SERIAL_PREFIX_MAX_WORLDS = 64
 _PARALLEL_CONTACT_MAX_COLORS = 8
 _PARALLEL_CONTACT_MIN_CAPACITY = 32768
 _MAX_ALTERNATING_BATCH_WORLDS = 2048
@@ -354,30 +355,22 @@ def _prepare_sparse_inequality_pgs(path: SparseSCCPath, problem: DualProblem) ->
     if contacts is not None and contacts.model_max_contacts_host > 0:
         if use_contact_order:
             sorter = path.contact_sorter
+            # Flatten (world, geometry A, geometry B) in lexicographic order.
+            # Reserve the largest signed key for inactive slots. Larger models
+            # keep the full geometry-pair sort followed by a stable world sort.
+            num_geoms = int(path.size.sum_of_num_geoms)
+            key_count = int(path.size.num_worlds) * num_geoms * num_geoms
+            pack_world = 0 < key_count < (1 << 63)
             wp.launch(
                 kernel=_prepare_contact_pair_sort,
                 dim=contacts.model_max_contacts_host,
                 inputs=[
                     contacts.model_active_contacts,
-                    contacts.gid_AB,
-                    sorter.sorted_keys,
-                    sorter.sorted_to_unsorted_map,
-                ],
-                device=path.device,
-            )
-            wp.utils.radix_sort_pairs(
-                sorter.sorted_keys_int64,
-                sorter.sorted_to_unsorted_map,
-                contacts.model_max_contacts_host,
-            )
-            wp.launch(
-                kernel=_prepare_contact_world_sort,
-                dim=contacts.model_max_contacts_host,
-                inputs=[
-                    contacts.model_active_contacts,
                     contacts.wid,
-                    sorter.sorted_to_unsorted_map,
+                    contacts.gid_AB,
+                    num_geoms if pack_world else 0,
                     sorter.sorted_keys,
+                    sorter.sorted_to_unsorted_map,
                 ],
                 device=path.device,
             )
@@ -385,13 +378,40 @@ def _prepare_sparse_inequality_pgs(path: SparseSCCPath, problem: DualProblem) ->
                 sorter.sorted_keys_int64,
                 sorter.sorted_to_unsorted_map,
                 contacts.model_max_contacts_host,
+                end_bit=key_count.bit_length() if pack_world else 64,
             )
-            wp.launch(
-                kernel=_prefix_active_contacts_by_world,
-                dim=1,
-                inputs=[path.size.num_worlds, problem.data.nc, path.contact_world_starts],
-                device=path.device,
-            )
+            # The stable world sort preserves pair order. Only the upper word
+            # contains the world ID, with all ones reserved for inactive slots.
+            if not pack_world and path.size.num_worlds > 1:
+                wp.launch(
+                    kernel=_prepare_contact_world_sort,
+                    dim=contacts.model_max_contacts_host,
+                    inputs=[
+                        contacts.model_active_contacts,
+                        contacts.wid,
+                        sorter.sorted_to_unsorted_map,
+                        sorter.sorted_keys,
+                    ],
+                    device=path.device,
+                )
+                wp.utils.radix_sort_pairs(
+                    sorter.sorted_keys_int64,
+                    sorter.sorted_to_unsorted_map,
+                    contacts.model_max_contacts_host,
+                    begin_bit=32,
+                    end_bit=32 + int(path.size.num_worlds).bit_length(),
+                )
+            if path.size.num_worlds <= _CONTACT_SERIAL_PREFIX_MAX_WORLDS:
+                # A single launch is cheaper than a device scan for short prefixes.
+                wp.launch(
+                    kernel=_prefix_active_contacts_by_world,
+                    dim=1,
+                    inputs=[path.size.num_worlds, problem.data.nc, path.contact_world_starts],
+                    device=path.device,
+                )
+            else:
+                # Entry zero stays at its initial value across graph replays.
+                wp.utils.array_scan(problem.data.nc, path.contact_world_starts[1:], inclusive=True)
             wp.launch(
                 kernel=_map_ordered_active_contacts,
                 dim=contacts.model_max_contacts_host,

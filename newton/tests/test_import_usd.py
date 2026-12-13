@@ -14491,14 +14491,11 @@ class TestTetMesh(unittest.TestCase):
         tet_indices = np.array([0, 1, 2, 3, 1, 2, 3, 4], dtype=np.int32)
         tm = newton.TetMesh(vertices, tet_indices)
 
-        # 2 tets * 4 faces = 8 total, minus 2 shared (face 1-2-3 appears in both) = 6 boundary
-        self.assertEqual(len(tm.surface_tri_indices), 6 * 3)
-
-        # Verify original winding is preserved (not lexicographically sorted)
-        tris = tm.surface_tri_indices.reshape(-1, 3)
-        sorted_tris = np.sort(tris, axis=1)
-        has_unsorted = np.any(tris != sorted_tris)
-        self.assertTrue(has_unsorted, "Surface triangles should preserve winding, not be sorted")
+        # Omit both copies of face 1-2-3 and preserve the other faces' order and winding.
+        np.testing.assert_array_equal(
+            tm.surface_tri_indices.reshape(-1, 3),
+            [[0, 2, 1], [0, 1, 3], [0, 3, 2], [2, 3, 4], [1, 2, 4], [1, 4, 3]],
+        )
 
     def test_tetmesh_material_scalar_broadcast(self):
         """Test that scalar material values are broadcast to per-element arrays."""

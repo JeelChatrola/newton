@@ -68,6 +68,15 @@ def _normalize_texture_input(texture: str | os.PathLike[str] | np.ndarray | None
     return np.ascontiguousarray(np.asarray(texture))
 
 
+def _group_quantized_vertices(rounded: np.ndarray) -> tuple[int, np.ndarray]:
+    """Return the group count and per-vertex IDs for rounded positions."""
+    keys = np.ascontiguousarray(rounded, dtype=np.int64)
+    # Each row is a fixed-width integer tuple. Only equality matters here.
+    row = np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))
+    unique, inverse = np.unique(keys.view(row).ravel(), return_inverse=True)
+    return len(unique), inverse
+
+
 class GeoType(enum.IntEnum):
     """
     Enumeration of geometric shape types supported in Newton.
@@ -308,6 +317,8 @@ class Mesh:
         """Convert triangle connectivity to int32 without changing values."""
         try:
             source = np.asarray(indices)
+            if source.dtype == np.int32:
+                return source.flatten()
             if np.iscomplexobj(source):
                 raise ValueError
             normalized = np.asarray(indices, dtype=np.int64)
@@ -1294,11 +1305,7 @@ class Mesh:
         together. Vertex positions are quantized to the nearest 1e-7 m bucket
         before hashing, so vertices closer than 100 nm collapse to one id."""
         if self._canonical_ids is None:
-            q = np.round(self._vertices * 1e7).astype(np.int64)
-            q_contig = np.ascontiguousarray(q)
-            void_verts = q_contig.view(np.dtype((np.void, q_contig.dtype.itemsize * q_contig.shape[1])))
-            _, canonical = np.unique(void_verts, return_inverse=True)
-            self._canonical_ids = canonical.ravel()
+            _, self._canonical_ids = _group_quantized_vertices(np.round(self._vertices * 1e7))
         return self._canonical_ids
 
     @staticmethod
@@ -1399,7 +1406,9 @@ class Mesh:
         face_norms: np.ndarray,
         tri_a: np.ndarray,
         tri_b: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        *,
+        return_diagnostics: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Compute per-pair dihedral diagnostics for two adjacent triangles.
 
         Inputs are aligned arrays of triangle indices for the two faces
@@ -1407,7 +1416,7 @@ class Mesh:
         unit_avg, area_sum)`` aligned with the inputs. ``valid`` is the
         non-degenerate-pair mask used by both callers; degenerate pairs
         carry NaN sentinels in ``angles``/``area_sum`` and zero-length
-        average normals.
+        average normals. When only filtering, skip the last three outputs.
         """
         n_a = face_normals[tri_a]
         n_b = face_normals[tri_b]
@@ -1417,6 +1426,8 @@ class Mesh:
         valid = (norm_a > 0.0) & (norm_b > 0.0)
         denom = np.where(valid, norm_a * norm_b, 1.0)
         cos_ab = np.clip(np.einsum("ij,ij->i", n_a, n_b) / denom, -1.0, 1.0)
+        if not return_diagnostics:
+            return valid, cos_ab, None, None, None
         angles_pair = np.where(valid, np.arccos(cos_ab), np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
             unit_a = n_a / np.where(norm_a[:, None] > 0.0, norm_a[:, None], 1.0)
@@ -1512,7 +1523,7 @@ class Mesh:
             tri_a = slots_a // 3
             tri_b = slots_b // 3
             valid, cos_ab, angles_pair, unit_avg, area_sum_pair = self._pair_dihedral_diagnostics(
-                face_normals, face_norms, tri_a, tri_b
+                face_normals, face_norms, tri_a, tri_b, return_diagnostics=return_diagnostics
             )
             # angle >= threshold  <=>  cos(angle) <= cos(threshold).
             keep_pair = (~valid) | (cos_ab <= cos_threshold)
@@ -1523,9 +1534,8 @@ class Mesh:
                 slot_avg_normal[slots_a] = unit_avg
                 slot_area_sum[slots_a] = area_sum_pair
 
-        # Sort to preserve the first-occurrence order used by ``edges``.
+        # flatnonzero already preserves the first-occurrence order used by ``edges``.
         kept_indices = np.flatnonzero(keep_slot)
-        kept_indices.sort()
         kept_edges = orig_edges[kept_indices]
         if not return_diagnostics:
             return kept_edges
@@ -2059,10 +2069,8 @@ class TetMesh:
         Returns:
             Flattened boundary triangle indices, 3 per triangle, int32.
         """
-        tet_indices = np.asarray(tet_indices, dtype=np.int32).flatten()
-        tets = tet_indices.reshape(-1, 4)
-        n = len(tets)
-        if n == 0:
+        tets = np.asarray(tet_indices, dtype=np.int32).reshape(-1, 4)
+        if not len(tets):
             return np.array([], dtype=np.int32)
 
         # Each tet contributes 4 faces with specific winding order:
@@ -2085,13 +2093,15 @@ class TetMesh:
         # Sort vertex indices per face to create canonical keys
         sorted_faces = np.sort(all_faces, axis=1)
 
-        # Find unique sorted faces and their counts
-        _, inverse, counts = np.unique(sorted_faces, axis=0, return_inverse=True, return_counts=True)
-
-        # Boundary faces appear exactly once
-        boundary_mask = counts[inverse] == 1
-
-        return all_faces[boundary_mask].astype(np.int32).flatten()
+        # Equal faces are adjacent in sorted order. Mark both sides of each
+        # match, including runs of more than two faces on non-manifold meshes.
+        order = np.lexsort(sorted_faces.T)
+        ordered = sorted_faces[order]
+        shared = np.all(ordered[1:] == ordered[:-1], axis=1)
+        boundary = np.ones(len(all_faces), dtype=bool)
+        boundary[order[:-1][shared]] = False
+        boundary[order[1:][shared]] = False
+        return all_faces[boundary].ravel()
 
     def _compute_surface_triangles(self) -> np.ndarray:
         return TetMesh.compute_surface_triangles(self._tet_indices)
