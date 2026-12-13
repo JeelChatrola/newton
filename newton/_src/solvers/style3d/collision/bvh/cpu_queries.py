@@ -13,7 +13,7 @@ from .kernels import _edges_near, _vertex_near_triangle
 
 @wp.kernel(enable_backward=False)
 def _buffer_candidates(
-    tree: wp.uint64,
+    tree: wp.handle,
     lower: wp.array[wp.vec3],
     upper: wp.array[wp.vec3],
     query_radius: float,
@@ -37,7 +37,7 @@ def _buffer_candidates(
 
 
 @wp.func
-def _visit_order(tree: wp.uint64, order: wp.array[int]):
+def _visit_order(tree: wp.handle, order: wp.array[int]):
     query = wp.bvh_query_aabb(tree, wp.vec3(-wp.inf), wp.vec3(wp.inf))
     index = int(-1)
     slot = int(0)
@@ -47,7 +47,7 @@ def _visit_order(tree: wp.uint64, order: wp.array[int]):
 
 
 @wp.kernel(enable_backward=False)
-def _read_orders(tri_tree: wp.uint64, edge_tree: wp.uint64, triangles: wp.array[int], edges: wp.array[int]):
+def _read_orders(tri_tree: wp.handle, edge_tree: wp.handle, triangles: wp.array[int], edges: wp.array[int]):
     if wp.tid() == 0:
         _visit_order(tri_tree, triangles)
     else:
