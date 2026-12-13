@@ -388,6 +388,30 @@ def _check_rigid_pile_determinism(device, solver_name, use_graph):
     _assert_snapshots_equal(first, second)
 
 
+def _check_implicit_actuator_global_mode(device):
+    """Solve the same coupled two-link drive twice with Warp determinism enabled."""
+    from newton.tests.test_actuators import _build_two_link, _make_implicit_actuator, _refresh_and_step  # noqa: PLC0415
+
+    with wp.ScopedDevice(device):
+        model = _build_two_link(device)
+        actuator, response = _make_implicit_actuator(model, device, kp=wp.full(2, 500.0), kd=wp.full(2, 5.0))
+        state = model.state()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        results = []
+        for _ in range(2):
+            control = model.control()
+            control.joint_target_q.fill_(1.0)
+            _refresh_and_step(actuator, response, state, control, 0.01)
+            results.append(_snapshot(control, ("joint_f",)))
+        if not np.all(np.isfinite(results[0]["joint_f"])) or not np.any(results[0]["joint_f"]):
+            raise AssertionError("expected finite, nonzero joint forces")
+        _assert_snapshots_equal(*results)
+
+
+def test_implicit_actuator_global_mode(test, device):
+    _run_isolated(test, "_check_implicit_actuator_global_mode", str(device), deterministic_mode=DETERMINISTIC_MODE)
+
+
 def _global_mode_collision_scene(device):
     builder = newton.ModelBuilder()
     builder.add_ground_plane()
@@ -818,6 +842,14 @@ for solver_name in ("featherstone", "mujoco"):
         check_output=False,
         requires=("mujoco", "mujoco_warp") if solver_name == "mujoco" else (),
     )
+
+add_function_test(
+    TestSolverDeterminism,
+    "test_implicit_actuator_global_mode",
+    test_implicit_actuator_global_mode,
+    devices=get_test_devices(mode="basic"),
+    check_output=False,
+)
 
 add_function_test(
     TestSolverDeterminism,

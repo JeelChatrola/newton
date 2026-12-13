@@ -258,7 +258,12 @@ def _build_coupled_solve_kernel(evaluate_force: wp.Function, clamp_chain: wp.Fun
             ff = wp.float64(feedforward[target_vel_indices[si]])
         return clamp_chain(evaluate_force(q_i, qd_i, tq, tqd, ff, params, si), q_i, qd_i, clamp_params, si)
 
-    @wp.kernel(enable_backward=False, module="unique")
+    # One thread owns each group's scratch. Keep the indexed subtractions
+    # separately rounded on CUDA. Warp's deterministic scatter rewrite rejects
+    # the direct reads of those same entries during back-substitution.
+    @wp.kernel(
+        enable_backward=False, module="unique", module_options={"deterministic": wp.DeterministicMode.NOT_GUARANTEED}
+    )
     def solve(
         group_size: wp.array[wp.int32],
         group_art: wp.array[wp.int32],
@@ -390,7 +395,8 @@ def _build_coupled_solve_kernel(evaluate_force: wp.Function, clamp_chain: wp.Fun
                     jbuf[g, k, k] = piv
                 for i in range(k + 1, ng):
                     fac = jbuf[g, i, k] / piv
-                    for j in range(k, ng):
+                    # The eliminated column is never read again.
+                    for j in range(k + 1, ng):
                         jbuf[g, i, j] -= fac * jbuf[g, k, j]
                     rbuf[g, i] -= fac * rbuf[g, k]
             for kk in range(ng):
