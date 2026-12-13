@@ -296,6 +296,14 @@ class TestTerrainGenerator(unittest.TestCase):
         vertices3, _indices3 = _random_grid_terrain(size, grid_width=0.5, seed=123)
         self.assertFalse(np.allclose(vertices1, vertices3))
 
+        # Each seeded draw raises the next box along Y before advancing along X.
+        grid, faces = _random_grid_terrain((1.0, 1.5), grid_width=0.5, seed=seed)
+        cells = grid.reshape(6, 24, 3)
+        np.testing.assert_array_equal(cells[:, 0, :2], [[0, 0], [0, 0.5], [0, 1], [0.5, 0], [0.5, 0.5], [0.5, 1]])
+        heights = np.random.default_rng(seed).uniform(-0.15, 0.15, 6).astype(np.float32)
+        np.testing.assert_array_equal(cells[:, 4, 2], heights)
+        np.testing.assert_array_equal(faces[36:72], faces[:36] + 24)
+
     def test_wave_terrain(self):
         """Test wave terrain generation."""
         size = (10.0, 10.0)
@@ -312,6 +320,8 @@ class TestTerrainGenerator(unittest.TestCase):
         # Wave should have variation in Z
         z_coords = vertices[:, 2]
         self.assertGreater(np.max(z_coords) - np.min(z_coords), 0.1)
+        np.testing.assert_array_equal(indices[:6], [0, 1, 50, 50, 1, 51])
+        np.testing.assert_array_equal(indices[-6:], [2448, 2449, 2498, 2498, 2449, 2499])
 
     def test_box_terrain(self):
         """Test box terrain generation."""

@@ -255,39 +255,25 @@ def _random_grid_terrain(
 
     num_boxes_x = int(size[0] / grid_width)
     num_boxes_y = int(size[1] / grid_width)
+    if num_boxes_x < 1 or num_boxes_y < 1:
+        raise ValueError("The grid must contain at least one cell along each axis.")
 
-    # Template box for a grid cell
+    # Keep x-major cell order so seeded heights map to the same boxes.
     template_vertices, template_faces = _create_box((grid_width, grid_width, 1.0))
+    template_vertices[:, 2] -= 0.5
+    vertices = np.tile(template_vertices, (num_boxes_x, num_boxes_y, 1, 1))
+    centers = np.array(
+        [i * grid_width + grid_width / 2 for i in range(max(num_boxes_x, num_boxes_y))],
+        dtype=np.result_type(template_vertices.dtype, grid_width / 2),
+    )
+    vertices[..., 0] += centers[:num_boxes_x, None, None]
+    vertices[..., 1] += centers[None, :num_boxes_y, None]
+    heights = rng.uniform(*grid_height_range, size=(num_boxes_x, num_boxes_y))
+    vertices[:, :, 4:8, 2] += heights[:, :, None]
 
-    # Create grid with random heights
-    all_vertices = []
-    all_faces = []
-    vertex_count = 0
-
-    for ix in range(num_boxes_x):
-        for it in range(num_boxes_y):
-            # Position grid cells starting from (0, 0) with proper alignment
-            x = ix * grid_width + grid_width / 2
-            y = it * grid_width + grid_width / 2
-            h_noise = rng.uniform(*grid_height_range)
-
-            # Offset vertices (box is centered at origin)
-            v = template_vertices.copy()
-            v[:, 0] += x
-            v[:, 1] += y
-            v[:, 2] -= 0.5
-
-            # Raise top face vertices (indices 4-7) by random height
-            v[4:8, 2] += h_noise
-
-            all_vertices.append(v)
-            all_faces.append(template_faces + vertex_count)
-            vertex_count += 24  # Each box has 24 vertices (4 per face, 6 faces)
-
-    vertices = np.vstack(all_vertices).astype(np.float32)
-    faces = np.vstack(all_faces).astype(np.int32)
-
-    return vertices, faces.flatten()
+    offsets = np.arange(num_boxes_x * num_boxes_y, dtype=np.int32) * len(template_vertices)
+    faces = template_faces + offsets[:, None, None]
+    return vertices.reshape(-1, 3), faces.ravel()
 
 
 def _wave_terrain(
@@ -307,27 +293,19 @@ def _wave_terrain(
     """
     x = np.linspace(0, size[0], resolution)
     y = np.linspace(0, size[1], resolution)
-    X, Y = np.meshgrid(x, y)
+    # Evaluate each sine once per axis and broadcast over the grid.
+    sx = np.sin(wave_frequency * np.pi * x / size[0])
+    sy = np.sin(wave_frequency * np.pi * y / size[1])
+    vertices = np.empty((y.size, x.size, 3), dtype=np.float32)
+    vertices[..., 0] = x
+    vertices[..., 1] = y[:, None]
+    vertices[..., 2] = wave_amplitude * sx * sy[:, None]
 
-    # Create 2D sine pattern that is naturally zero at all boundaries
-    # sin(n*pi*x/L) is zero at x=0 and x=L for integer n
-    Z = wave_amplitude * np.sin(wave_frequency * np.pi * X / size[0]) * np.sin(wave_frequency * np.pi * Y / size[1])
-
-    # Create vertices and faces
-    vertices = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()]).astype(np.float32)
-
-    faces = []
-    for i in range(resolution - 1):
-        for j in range(resolution - 1):
-            v0 = i * resolution + j
-            v1 = i * resolution + (j + 1)
-            v2 = (i + 1) * resolution + j
-            v3 = (i + 1) * resolution + (j + 1)
-            # Counter-clockwise winding for upward-facing triangles
-            faces.append([v0, v1, v2])
-            faces.append([v2, v1, v3])
-
-    return vertices, np.array(faces, dtype=np.int32).flatten()
+    # Two counter-clockwise triangles per cell, relative to its first vertex.
+    corners = np.arange(x.size * y.size, dtype=np.int32).reshape(y.size, x.size)
+    offsets = np.array([0, 1, x.size, x.size, 1, x.size + 1], dtype=np.int32)
+    faces = corners[:-1, :-1, None] + offsets
+    return vertices.reshape(-1, 3), faces.ravel()
 
 
 def _box_terrain(
