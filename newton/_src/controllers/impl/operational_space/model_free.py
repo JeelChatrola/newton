@@ -116,6 +116,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from ....utils.selection import _ragged_arange
 from ...controller import ControllerBase
 from ...utils import _bake_optional_float_array, _validate_array
 from .._common import (
@@ -692,16 +693,9 @@ class ControllerOperationalSpaceModelFree(ControllerBase):
         # Flat-DOF -> (robot, slot) tables, needed so the final
         # Jacobian-transpose force mapping can write directly into the
         # compact total_controlled_dofs layout.
-        self._robot_of_dof = wp.array(
-            np.repeat(np.arange(controlled_robot_count, dtype=np.int32), controlled_dofs_per_robot_np),
-            dtype=wp.int32,
-            device=self._device,
-        )
-        self._slot_of_dof = wp.array(
-            np.concatenate([np.arange(dof_count, dtype=np.int32) for dof_count in controlled_dofs_per_robot_np]),
-            dtype=wp.int32,
-            device=self._device,
-        )
+        robots, slots = _ragged_arange(0, controlled_dofs_per_robot_np)
+        self._robot_of_dof = wp.array(robots, dtype=wp.int32, device=self._device)
+        self._slot_of_dof = wp.array(slots, dtype=wp.int32, device=self._device)
 
         # Per-robot flat starting index into the compact total_controlled_dofs
         # layout, needed only by the null-space posture term's block-matrix

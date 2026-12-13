@@ -55,6 +55,7 @@ from typing import Any
 import numpy as np
 import warp as wp
 
+from ....utils.selection import _ragged_arange
 from ...controller import ControllerBase
 from ...utils import _bake_optional_float_array, _validate_array
 from .._common import (
@@ -88,6 +89,16 @@ from ._common import (
 )
 
 _CANONICAL_TASK_AXIS_COUNT = 6
+
+
+def _pack_active_axes(weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pack each robot's active task axes into leading slots in canonical order."""
+    active = weights > 0.0
+    counts = active.sum(axis=1, dtype=np.int32)
+    axes = np.zeros(active.shape, dtype=np.int32)
+    slots = np.arange(_CANONICAL_TASK_AXIS_COUNT) < counts[:, None]
+    axes[slots] = np.nonzero(active)[1]
+    return counts, axes
 
 
 def _validate_non_negative_gain(value: wp.array[wp.float32] | float | None, name: str) -> None:
@@ -431,23 +442,13 @@ class ControllerDifferentialIKModelFree(ControllerBase):
         # structurally excluded from it. A nonzero weight's magnitude still
         # matters once its axis has been gathered -- it is a genuine soft
         # weight there.
-        axis_active_np = axis_weight_np > 0.0
-        task_dim_np = axis_active_np.sum(axis=1).astype(np.int32)
+        task_dim_np, active_axis_of_slot_np = _pack_active_axes(axis_weight_np)
         if task_dim_np.min() < 1:
             bad_robots = np.flatnonzero(task_dim_np < 1)
             raise ValueError(
                 f"axis_weight is all-zero for robot(s) {bad_robots.tolist()}; every robot needs at least one "
                 "nonzero-weighted task axis."
             )
-
-        # Compact-slot -> canonical-axis lookup, one row per robot: slot k of
-        # the k'th active entry in axis_weight_np[robot], in canonical
-        # order; entries at or beyond that robot's own task_dim are never
-        # read.
-        active_axis_of_slot_np = np.zeros((controlled_robot_count, _CANONICAL_TASK_AXIS_COUNT), dtype=np.int32)
-        for robot in range(controlled_robot_count):
-            active = np.flatnonzero(axis_active_np[robot])
-            active_axis_of_slot_np[robot, : active.size] = active
 
         if not (isinstance(bandwidth, (int, float)) and not isinstance(bandwidth, bool)):
             _validate_array(
@@ -606,14 +607,7 @@ class ControllerDifferentialIKModelFree(ControllerBase):
             # that robot's null-space projector is unconstrained (N = I),
             # not an error -- there's no "nothing to solve for" problem the
             # way there is for the primary task.
-            null_space_axis_active_np = null_space_axes_np > 0.0
-            null_space_task_dim_np = null_space_axis_active_np.sum(axis=1).astype(np.int32)
-            null_space_active_axis_of_slot_np = np.zeros(
-                (controlled_robot_count, _CANONICAL_TASK_AXIS_COUNT), dtype=np.int32
-            )
-            for robot in range(controlled_robot_count):
-                active = np.flatnonzero(null_space_axis_active_np[robot])
-                null_space_active_axis_of_slot_np[robot, : active.size] = active
+            null_space_task_dim_np, null_space_active_axis_of_slot_np = _pack_active_axes(null_space_axes_np)
         elif null_space_axes is not None:
             raise ValueError(
                 "null_space_axes was given but neither use_joint_limit_avoidance nor "
@@ -635,9 +629,7 @@ class ControllerDifferentialIKModelFree(ControllerBase):
         # reason controlled_dofs_per_robot is.
         self._task_dim = wp.array(task_dim_np, dtype=wp.int32, device=self._device)
         self._active_axis_of_slot = wp.array2d(active_axis_of_slot_np, dtype=wp.int32, device=self._device)
-        self._axis_weight = wp.array(
-            [wp.spatial_vector(*row) for row in axis_weight_np], dtype=wp.spatial_vector, device=self._device
-        )
+        self._axis_weight = wp.array(axis_weight_np, dtype=wp.spatial_vector, device=self._device)
 
         # Same shape as task_dim/active_axis_of_slot above, but for the
         # null-space projector's own notion of "the task" (null_space_axes),
@@ -661,18 +653,9 @@ class ControllerDifferentialIKModelFree(ControllerBase):
         # Flat-DOF -> (robot, slot) table, so the Jacobian-transpose finish
         # can run as a flat launch over total_controlled_dofs instead of a
         # padded 2-D one.
-        self._robot_of_dof = wp.array(
-            np.repeat(np.arange(controlled_robot_count, dtype=np.int32), controlled_dofs_per_robot_np),
-            dtype=wp.int32,
-            device=self._device,
-        )
-        self._slot_of_dof = wp.array(
-            np.concatenate(
-                [np.arange(n, dtype=np.int32) for n in controlled_dofs_per_robot_np] or [np.empty(0, np.int32)]
-            ),
-            dtype=wp.int32,
-            device=self._device,
-        )
+        robots, slots = _ragged_arange(0, controlled_dofs_per_robot_np)
+        self._robot_of_dof = wp.array(robots, dtype=wp.int32, device=self._device)
+        self._slot_of_dof = wp.array(slots, dtype=wp.int32, device=self._device)
 
         self._bandwidth_baked = _bake_optional_float_array(
             bandwidth, total_controlled_dofs, device=self._device, requires_grad=self._requires_grad
