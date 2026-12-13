@@ -276,18 +276,20 @@ class IKOptimizerLM:
 
     def _parallel_for_objectives(self, fn: Callable[..., None], *extra: Any) -> None:
         """Run <fn(obj, offset, *extra)> across objectives on parallel CUDA streams."""
-        if self.device.is_cuda:
+        last = len(self.objectives) - 1
+        if self.device.is_cuda and last >= 0:
             main = wp.get_stream(self.device)
-            init_evt = main.record_event()
-            for obj, offset, obj_stream, sync_event in zip(
-                self.objectives, self.residual_offsets, self.objective_streams, self.sync_events, strict=False
-            ):
-                obj_stream.wait_event(init_evt)
-                with wp.ScopedStream(obj_stream):
-                    fn(obj, offset, *extra)
-                obj_stream.record_event(sync_event)
-            for sync_event in self.sync_events:
-                main.wait_event(sync_event)
+            # ScopedStream waits on the main stream at entry. Leave the last
+            # objective on the main stream and join the others after it.
+            for i in range(last):
+                stream = self.objective_streams[i]
+                with wp.ScopedStream(stream):
+                    fn(self.objectives[i], self.residual_offsets[i], *extra)
+                stream.record_event(self.sync_events[i])
+            with wp.ScopedDevice(self.device):
+                fn(self.objectives[last], self.residual_offsets[last], *extra)
+            for event in self.sync_events[:last]:
+                main.wait_event(event)
         else:
             for obj, offset in zip(self.objectives, self.residual_offsets, strict=False):
                 fn(obj, offset, *extra)
