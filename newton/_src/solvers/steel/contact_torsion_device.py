@@ -495,6 +495,39 @@ def _link_propagation_group(
     return spin
 
 
+@wp.func
+def _compatible_points(work: _Workspace, c: int, other: int):
+    if _host_dot3(work.normal[c], work.normal[other]) < _NORMAL_COSINE:
+        return False
+    if wp.abs(_host_dot3(work.normal[c], work.point[c] - work.point[other])) > _TOUCH_TOLERANCE:
+        return False
+    return True
+
+
+@wp.kernel(enable_backward=False)
+def _preassign_point_groups(work: _Workspace):
+    """Resolve contacts compatible with every earlier witness of their shape pair in parallel."""
+    i = wp.tid()
+    c = work.indices[i]
+    if work.eligible[c] != 1:
+        return
+
+    # Keys are the segment base plus the original contact index. If every
+    # potential member passes, the first cluster is guaranteed to match.
+    start = _lower_bound(work.keys, work.keys[i] - wp.int64(c), i)
+    first = c
+    for j in range(start, i):
+        other = work.indices[j]
+        if work.eligible[other] != 1:
+            continue
+        if work.shape_a[c] != work.shape_a[other] or work.shape_b[c] != work.shape_b[other]:
+            continue
+        if not _compatible_points(work, c, other):
+            return
+        first = wp.min(first, other)
+    work.group[c] = first
+
+
 @wp.kernel(enable_backward=False)
 def _group_world(
     contact_capacity: int,
@@ -529,36 +562,36 @@ def _group_world(
         c = work.indices[i]
         if work.eligible[c] != 1:
             continue
-        first_pair = c
-        chosen = int(-1)
-        for j in range(start, i):
-            other = work.indices[j]
-            if work.eligible[other] != 1:
-                continue
-            same = bool(False)
-            if patch_mode != 0:
-                same = work.owner[c] == work.owner[other]
-            else:
-                same = work.shape_a[c] == work.shape_a[other] and work.shape_b[c] == work.shape_b[other]
-            if not same:
-                continue
-            first_pair = wp.min(first_pair, other)
-            if work.group[other] != other:
-                continue
-            compatible = bool(True)
-            if patch_mode == 0:
-                member = other
-                while member >= 0:
-                    if _host_dot3(work.normal[c], work.normal[member]) < _NORMAL_COSINE:
-                        compatible = False
-                    if wp.abs(_host_dot3(work.normal[c], work.point[c] - work.point[member])) > _TOUCH_TOLERANCE:
-                        compatible = False
-                    member = work.next_member[member]
-            if compatible and chosen < 0:
-                chosen = other
+        chosen = work.group[c]
+        first_pair = chosen
+        if chosen < 0:
+            # Compatibility is not transitive. Resolve ambiguous contacts in
+            # order against the actual members of each cluster.
+            first_pair = c
+            for j in range(start, i):
+                other = work.indices[j]
+                if work.group[other] != other:
+                    continue
+                if patch_mode != 0:
+                    if work.owner[c] != work.owner[other]:
+                        continue
+                elif work.shape_a[c] != work.shape_a[other] or work.shape_b[c] != work.shape_b[other]:
+                    continue
+                first_pair = wp.min(first_pair, other)
+                compatible = bool(True)
+                if patch_mode == 0:
+                    member = other
+                    while member >= 0:
+                        if not _compatible_points(work, c, member):
+                            compatible = False
+                            break
+                        member = work.next_member[member]
+                if compatible:
+                    chosen = other
+                    break
         if chosen < 0:
             chosen = c
-        else:
+        elif chosen != c:
             work.next_member[work.tail[chosen]] = c
             work.tail[chosen] = c
         work.group[c] = chosen
@@ -568,17 +601,21 @@ def _group_world(
         rep = work.indices[i]
         if work.group[rep] != rep:
             continue
-        rejected = bool(False)
+        if patch_mode != 0:
+            rejected = bool(False)
+            for j in range(start, end):
+                c = work.indices[j]
+                if work.eligible[c] == -1 and work.owner[c] == work.owner[rep]:
+                    rejected = True
+                    break
+            if rejected:
+                continue
         anchor_count = int(0)
         first_anchor = int(-1)
         touching = int(-1)
         radius = float(0.0)
-        for j in range(start, end):
-            c = work.indices[j]
-            if patch_mode != 0 and work.eligible[c] == -1 and work.owner[c] == work.owner[rep]:
-                rejected = True
-            if work.group[c] != rep:
-                continue
+        c = rep
+        while c >= 0:
             radius = wp.max(radius, wp.max(shape_radius[work.shape_a[c]], shape_radius[work.shape_b[c]]))
             if work.anchor[c] != 0:
                 anchor_count += 1
@@ -586,8 +623,10 @@ def _group_world(
                     first_anchor = c
             if touching < 0 and work.gap[c] <= _TOUCH_TOLERANCE:
                 touching = c
-        if rejected:
-            continue
+                # Point clusters contain only anchors of one shape pair.
+                if patch_mode == 0:
+                    break
+            c = work.next_member[c]
         # Check every non-rejected region, even when it has no touching anchor.
         # This is the host oracle's exact load-ring membership condition.
         if patch_mode != 0:
@@ -1144,6 +1183,8 @@ class DeviceTorsionPreparation:
             )
         else:
             wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity, end_bit=self._sort_bits)
+            if not patches and device.is_cuda:
+                wp.launch(_preassign_point_groups, dim=self.capacity, inputs=[w], device=device)
             wp.launch(
                 _group_world,
                 dim=self.families * s._world_count,
