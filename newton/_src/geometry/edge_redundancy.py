@@ -4,7 +4,7 @@
 """Redundant-edge detection: dihedral-angle pre-filter + opt-in box absorption.
 
 For each surviving manifold edge we build an oriented box in the edge frame
-(``dir``, ``tang``, ``normal``), broad-phase via SAP, and test segment-in-box
+(``dir``, ``tang``, ``normal``), broad-phase via BVH, and test segment-in-box
 exactly. :func:`resolve_edge_removals` then picks kept/removed greedily.
 Output adjacency is CSR (absorbed edges per box).
 """
@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import numpy as np
 import warp as wp
 
+from .broad_phase_common import write_pair
 from .broad_phase_sap import BroadPhaseSAP
 from .flags import ShapeFlags
 
@@ -53,7 +54,7 @@ class EdgeRedundancyResult:
             ``absorbed_indices[absorbed_offsets[j]:absorbed_offsets[j+1]]``.
             Intra-slice order is unspecified (GPU atomics);
             :func:`resolve_edge_removals` is order-insensitive.
-        broad_phase_pair_count [-]: AABB pairs returned by SAP.
+        broad_phase_pair_count [-]: AABB pairs returned by the broad phase.
         aabb_diagonal [m]: Mesh world-space AABB diagonal.
         half_normal [m]: Box half-extent along the edge normal.
         half_lateral [m]: Box half-extent in-plane (across the edge and as
@@ -162,9 +163,9 @@ def _compute_box_aabb_kernel(
     i = wp.tid()
 
     if box_valid[i] == 0:
-        # Inverted AABB so SAP never overlaps it.
-        aabb_lower[i] = wp.vec3(1.0e30, 1.0e30, 1.0e30)
-        aabb_upper[i] = wp.vec3(-1.0e30, -1.0e30, -1.0e30)
+        # Keep finite, ordered bounds for the tree. Queries exclude invalid boxes.
+        aabb_lower[i] = wp.vec3()
+        aabb_upper[i] = wp.vec3()
         return
 
     c = box_center[i]
@@ -181,6 +182,26 @@ def _compute_box_aabb_kernel(
 
     aabb_lower[i] = c - world_half
     aabb_upper[i] = c + world_half
+
+
+@wp.kernel(enable_backward=False)
+def _query_edge_pairs(
+    tree: wp.uint64,
+    lower: wp.array[wp.vec3],
+    upper: wp.array[wp.vec3],
+    valid: wp.array[wp.int32],
+    pairs: wp.array[wp.vec2i],
+    pair_count: wp.array[wp.int32],
+):
+    i = wp.tid()
+    if valid[i] == 0:
+        return
+
+    query = wp.bvh_query_aabb(tree, lower[i], upper[i])
+    j = int(0)
+    while wp.bvh_query_next(query, j):
+        if i < j and valid[j] != 0:
+            write_pair(wp.vec2i(i, j), pairs, pair_count, pairs.shape[0])
 
 
 @wp.func
@@ -362,18 +383,6 @@ def _scatter_absorbed_per_box_kernel(
         absorbed_indices[absorbed_offsets[b] + slot] = a
 
 
-@wp.kernel
-def _mark_candidates_kernel(
-    num_absorbers_per_edge: wp.array[wp.int32],
-    candidate_for_removal: wp.array[wp.int32],
-):
-    i = wp.tid()
-    if num_absorbers_per_edge[i] > 0:
-        candidate_for_removal[i] = 1
-    else:
-        candidate_for_removal[i] = 0
-
-
 # -----------------------------------------------------------------------------
 # Public entry point
 # -----------------------------------------------------------------------------
@@ -415,9 +424,9 @@ def find_redundant_edges(
             ``candidate_for_removal``, and the CSR adjacency. Default 10
             deg. Also stored on the result as the default for
             :func:`resolve_edge_removals`.
-        initial_pair_capacity_factor: SAP pair-buffer size in multiples of
+        initial_pair_capacity_factor: Initial pair-buffer size in multiples of
             the manifold-edge count.
-        max_retries: Max grow-on-overflow attempts for the SAP pair buffer.
+        max_retries: Maximum number of times to grow the pair buffer on overflow.
         device: Optional Warp device.
         precomputed_filter: Optional ``(edges, angles, avg_normals,
             area_sums)`` from a previous
@@ -520,43 +529,42 @@ def find_redundant_edges(
             outputs=[aabb_lower, aabb_upper],
         )
 
-        shape_world_np = np.zeros(n_edges, dtype=np.int32)
-        shape_collision_group_np = np.ones(n_edges, dtype=np.int32)
-        shape_flags_np = np.full(n_edges, int(ShapeFlags.COLLIDE_SHAPES), dtype=np.int32)
-        # Clear the collide flag on degenerate boxes so SAP skips them.
-        valid_host = box_valid.numpy()
-        shape_flags_np[valid_host == 0] = 0
-
-        shape_world_wp = wp.array(shape_world_np, dtype=wp.int32)
-        shape_collision_group_wp = wp.array(shape_collision_group_np, dtype=wp.int32)
-        shape_flags_wp = wp.array(shape_flags_np, dtype=wp.int32)
-
-        sap = BroadPhaseSAP(shape_world=shape_world_wp, shape_flags=shape_flags_wp)
-
-        candidate_pair_count = wp.zeros(1, dtype=wp.int32)
+        tree = wp.Bvh(aabb_lower, aabb_upper)
+        candidate_pair_count = wp.empty(1, dtype=wp.int32)
         capacity = max(64, initial_pair_capacity_factor * n_edges)
         attempts = 0
         actual_pair_count = 0
         candidate_pair: wp.array | None = None
         while True:
             candidate_pair = wp.empty(capacity, dtype=wp.vec2i)
-            sap.launch(
-                shape_lower=aabb_lower,
-                shape_upper=aabb_upper,
-                shape_gap=None,
-                shape_collision_group=shape_collision_group_wp,
-                shape_world=shape_world_wp,
-                shape_count=n_edges,
-                candidate_pair=candidate_pair,
-                candidate_pair_count=candidate_pair_count,
+            candidate_pair_count.zero_()
+            wp.launch(
+                kernel=_query_edge_pairs,
+                dim=n_edges,
+                inputs=[tree.id, aabb_lower, aabb_upper, box_valid],
+                outputs=[candidate_pair, candidate_pair_count],
             )
             actual_pair_count = int(candidate_pair_count.numpy()[0])
             if actual_pair_count <= capacity:
                 break
             attempts += 1
             if attempts > max_retries:
-                # SAP truncated; report via broad_phase_pair_count == capacity.
-                actual_pair_count = capacity
+                # A truncated buffer exposes the traversal order. Keep the original
+                # sweep order when the caller has disabled buffer growth.
+                world = np.zeros(n_edges, dtype=np.int32)
+                flags = box_valid.numpy() * int(ShapeFlags.COLLIDE_SHAPES)
+                sap = BroadPhaseSAP(shape_world=world, shape_flags=flags, device=device)
+                sap.launch(
+                    shape_lower=aabb_lower,
+                    shape_upper=aabb_upper,
+                    shape_gap=None,
+                    shape_collision_group=wp.ones(n_edges, dtype=wp.int32),
+                    shape_world=wp.array(world, dtype=wp.int32),
+                    shape_count=n_edges,
+                    candidate_pair=candidate_pair,
+                    candidate_pair_count=candidate_pair_count,
+                )
+                actual_pair_count = min(capacity, int(candidate_pair_count.numpy()[0]))
                 break
             capacity = max(actual_pair_count, capacity * 2)
 
@@ -628,15 +636,6 @@ def find_redundant_edges(
                 outputs=[write_cursor, absorbed_indices],
             )
 
-        candidate_for_removal = wp.zeros(n_edges, dtype=wp.int32)
-        wp.launch(
-            kernel=_mark_candidates_kernel,
-            dim=n_edges,
-            inputs=[num_absorbers_per_edge],
-            outputs=[candidate_for_removal],
-        )
-
-        candidate_host = candidate_for_removal.numpy().astype(bool)
         num_absorbers_host = num_absorbers_per_edge.numpy()
         absorb_count_host = absorb_count_per_box.numpy()
         absorbed_indices_host = absorbed_indices.numpy()[:total_pairs]
@@ -645,7 +644,7 @@ def find_redundant_edges(
         edge_indices=edge_indices_np.reshape(-1, 2),
         dihedral_angles=edge_angles_np,
         adjacent_face_area_sum=edge_area_sums_np,
-        candidate_for_removal=candidate_host,
+        candidate_for_removal=num_absorbers_host > 0,
         num_absorbers_per_edge=num_absorbers_host,
         absorb_count_per_box=absorb_count_host,
         absorbed_offsets=offsets_host,
@@ -733,7 +732,7 @@ def resolve_edge_removals(
 
     offsets = result.absorbed_offsets
     indices = result.absorbed_indices
-    angles = result.dihedral_angles
+    removable = result.dihedral_angles < threshold
 
     for box_idx in order:
         if absorb_count[box_idx] == 0:
@@ -742,15 +741,15 @@ def resolve_edge_removals(
             continue
 
         kept[box_idx] = True
+        # Protect this container from later boxes, even if they overlap.
+        removable[box_idx] = False
 
         lo = int(offsets[box_idx])
         hi = int(offsets[box_idx + 1])
         if hi <= lo:
             continue
         absorbed = indices[lo:hi]
-        flag = (angles[absorbed] < threshold) & (~kept[absorbed])
-        if np.any(flag):
-            to_remove[absorbed[flag]] = True
+        to_remove[absorbed[removable[absorbed]]] = True
 
     assert not np.any(kept & to_remove), "kept and to_remove overlap"
 

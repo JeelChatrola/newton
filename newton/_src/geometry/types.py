@@ -1350,7 +1350,9 @@ class Mesh:
         face_norms: np.ndarray,
         tri_a: np.ndarray,
         tri_b: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        *,
+        return_diagnostics: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Compute per-pair dihedral diagnostics for two adjacent triangles.
 
         Inputs are aligned arrays of triangle indices for the two faces
@@ -1358,7 +1360,7 @@ class Mesh:
         unit_avg, area_sum)`` aligned with the inputs. ``valid`` is the
         non-degenerate-pair mask used by both callers; degenerate pairs
         carry NaN sentinels in ``angles``/``area_sum`` and zero-length
-        average normals.
+        average normals. When only filtering, skip the last three outputs.
         """
         n_a = face_normals[tri_a]
         n_b = face_normals[tri_b]
@@ -1368,6 +1370,8 @@ class Mesh:
         valid = (norm_a > 0.0) & (norm_b > 0.0)
         denom = np.where(valid, norm_a * norm_b, 1.0)
         cos_ab = np.clip(np.einsum("ij,ij->i", n_a, n_b) / denom, -1.0, 1.0)
+        if not return_diagnostics:
+            return valid, cos_ab, None, None, None
         angles_pair = np.where(valid, np.arccos(cos_ab), np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
             unit_a = n_a / np.where(norm_a[:, None] > 0.0, norm_a[:, None], 1.0)
@@ -1463,7 +1467,7 @@ class Mesh:
             tri_a = slots_a // 3
             tri_b = slots_b // 3
             valid, cos_ab, angles_pair, unit_avg, area_sum_pair = self._pair_dihedral_diagnostics(
-                face_normals, face_norms, tri_a, tri_b
+                face_normals, face_norms, tri_a, tri_b, return_diagnostics=return_diagnostics
             )
             # angle >= threshold  <=>  cos(angle) <= cos(threshold).
             keep_pair = (~valid) | (cos_ab <= cos_threshold)
@@ -1474,9 +1478,8 @@ class Mesh:
                 slot_avg_normal[slots_a] = unit_avg
                 slot_area_sum[slots_a] = area_sum_pair
 
-        # Sort to preserve the first-occurrence order used by ``edges``.
+        # flatnonzero already preserves the first-occurrence order used by ``edges``.
         kept_indices = np.flatnonzero(keep_slot)
-        kept_indices.sort()
         kept_edges = orig_edges[kept_indices]
         if not return_diagnostics:
             return kept_edges
