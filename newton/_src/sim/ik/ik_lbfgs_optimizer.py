@@ -22,7 +22,7 @@ from .ik_common import (
     eval_fk_batched,
     fk_accum,
 )
-from .ik_objectives import IKObjective
+from .ik_objectives import IKObjective, IKObjectiveJointLimit, IKObjectivePosition, IKObjectiveRotation
 
 
 @wp.kernel
@@ -222,6 +222,11 @@ class IKOptimizerLBFGS:
 
         self.has_analytic_objective = any(o.supports_analytic() for o in objectives)
         self.has_autodiff_objective = any(not o.supports_analytic() for o in objectives)
+        # A custom objective can update state on each residual evaluation.
+        # Only the built-in implementations are known to be safe to reuse.
+        self._reuse_analytic_residuals = all(
+            type(obj) in (IKObjectivePosition, IKObjectiveRotation, IKObjectiveJointLimit) for obj in objectives
+        )
 
         self._alloc_solver_buffers(grad)
         self.problem_idx = problem_idx if problem_idx is not None else self.problem_idx_identity
@@ -951,7 +956,7 @@ class IKOptimizerLBFGS:
         ctx = self._ctx_solver(joint_q)
         # Analytic gradients can reuse the poses and residuals from compute_costs.
         # Autodiff still records the forward pass on its tape.
-        self._gradient_at(ctx, self.gradient, residuals_ready=True)
+        self._gradient_at(ctx, self.gradient, residuals_ready=self._reuse_analytic_residuals)
 
         if iteration == 0:
             wp.copy(self.gradient_prev, self.gradient)
