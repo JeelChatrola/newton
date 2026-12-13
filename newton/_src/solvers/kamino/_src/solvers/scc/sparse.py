@@ -370,22 +370,27 @@ def _prepare_sparse_inequality_pgs(path: SparseSCCPath, problem: DualProblem) ->
                 sorter.sorted_to_unsorted_map,
                 contacts.model_max_contacts_host,
             )
-            wp.launch(
-                kernel=_prepare_contact_world_sort,
-                dim=contacts.model_max_contacts_host,
-                inputs=[
-                    contacts.model_active_contacts,
-                    contacts.wid,
+            # The stable world sort preserves pair order. Only the upper word
+            # contains the world ID, with all ones reserved for inactive slots.
+            if path.size.num_worlds > 1:
+                wp.launch(
+                    kernel=_prepare_contact_world_sort,
+                    dim=contacts.model_max_contacts_host,
+                    inputs=[
+                        contacts.model_active_contacts,
+                        contacts.wid,
+                        sorter.sorted_to_unsorted_map,
+                        sorter.sorted_keys,
+                    ],
+                    device=path.device,
+                )
+                wp.utils.radix_sort_pairs(
+                    sorter.sorted_keys_int64,
                     sorter.sorted_to_unsorted_map,
-                    sorter.sorted_keys,
-                ],
-                device=path.device,
-            )
-            wp.utils.radix_sort_pairs(
-                sorter.sorted_keys_int64,
-                sorter.sorted_to_unsorted_map,
-                contacts.model_max_contacts_host,
-            )
+                    contacts.model_max_contacts_host,
+                    begin_bit=32,
+                    end_bit=32 + int(path.size.num_worlds).bit_length(),
+                )
             wp.launch(
                 kernel=_prefix_active_contacts_by_world,
                 dim=1,
