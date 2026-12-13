@@ -8,6 +8,7 @@ import math
 import sys
 import unittest
 import warnings
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ from newton._src.core.types import MAXVAL
 from newton._src.geometry.sdf_planar_recovery import MeshRecoveryData
 from newton._src.geometry.soft_contacts_mesh import _SoftContactFilterData
 from newton._src.geometry.tri_mesh_collision import build_tri_mesh_collision_info
+from newton._src.solvers.coupled.model_view import ModelView
 from newton._src.solvers.vbd import particle_vbd_kernels, rigid_vbd_kernels
 from newton._src.solvers.vbd.particle_vbd_kernels import (
     NUM_THREADS_PER_COLLISION_PRIMITIVE,
@@ -6736,7 +6738,7 @@ def _two_particle_tile_solve_matches_scalar(test, device):
     wp.launch(
         scalar_kernel,
         dim=model.particle_count,
-        inputs=inputs,
+        inputs=[*inputs, None],
         outputs=[scalar_displacements, None],
         device=device,
     )
@@ -6886,6 +6888,7 @@ def _make_tet_accumulation_kernel(accumulate):
             adjacency,
             wp.vec3(),
             wp.mat33(),
+            empty_scalars,
         )
 
         forces[vertex] = force
@@ -7003,7 +7006,7 @@ def _tet_only_tile_solve_matches_scalar(test, device):
     wp.launch(
         scalar_kernel,
         dim=model.particle_count,
-        inputs=inputs,
+        inputs=[*inputs, None],
         outputs=[scalar_displacements, None],
         device=device,
     )
@@ -10387,6 +10390,119 @@ def _kinematic_cloth_model(device, kinematic, dim=2, gravity=(0.0, 0.0, -10.0), 
         cloth.particle_flags[i] |= int(newton.ParticleFlags.KINEMATIC)
     cloth.color()
     return cloth.finalize(device=device)
+
+
+def _hinge_damping_particle_view(test, device):
+    """Keep hinge damping local to the particles visible through a solver's model view."""
+    builder = newton.ModelBuilder()
+    for x in (0.0, 2.0):
+        builder.add_cloth_grid(
+            pos=(x, 0.0, 1.0),
+            rot=wp.quat_identity(),
+            vel=(0.0, 0.0, 0.0),
+            dim_x=9,
+            dim_y=9,
+            cell_x=0.05,
+            cell_y=0.05,
+            mass=0.1,
+            edge_ke=10.0,
+            edge_kd=0.03,
+        )
+    builder.color(include_bending=True)
+    model = builder.finalize(device=device)
+    view = ModelView(model, "first cloth")
+    view.particle_count = 100
+    excluded = np.all(view.edge_indices.numpy() >= view.particle_count, axis=1)
+    test.assertTrue(np.any(excluded))
+
+    displacement = np.random.default_rng(581).normal(0.0, 0.013, size=(model.particle_count, 3)).astype(np.float32)
+    outputs = []
+    for recorded in (True, False):
+        solver = newton.solvers.SolverVBD(view, iterations=2)
+        state, dest, control = model.state(), model.state(), model.control()
+        state.particle_q.assign(model.particle_q.numpy() + displacement)
+        with wp.Tape() if recorded else nullcontext():
+            solver.step(state, dest, control, None, 0.001)
+        if not recorded:
+            # Rows for the other cloth have no previous-position entries in this view.
+            test.assertTrue(np.all(solver._hinge_anchor_angles.numpy()[excluded] > np.pi))
+        outputs.append(
+            (dest.particle_q.numpy()[: view.particle_count], dest.particle_qd.numpy()[: view.particle_count])
+        )
+    for reference, actual in zip(*outputs, strict=True):
+        np.testing.assert_array_equal(reference, actual)
+
+
+add_function_test(TestSolverVBD, "test_hinge_damping_particle_view", _hinge_damping_particle_view, devices=cpu_devices)
+
+
+def _elastic_sweep_live_inputs(test, device):
+    """Keep same-color reads, rebound arrays, and caller-owned capture consistent with eager Warp."""
+
+    def rollout(eager):
+        model = _kinematic_cloth_model(device, kinematic=[0], dim=9 if device.is_cpu else 3)
+        solver = newton.solvers.SolverVBD(model, iterations=4)
+        state, dest, control = model.state(), model.state(), model.control()
+        alt_stream = wp.Stream(device) if device.is_cuda else None
+        snapshots = []
+        for step in range(13):
+            if step == 4:
+                # The two user groups each contain adjacent particles.
+                ids = np.arange(model.particle_count, dtype=np.int32).reshape(2, -1)
+                model.particle_color_groups = [wp.array(row, device=device) for row in ids]
+            if step == 5 and device.is_cpu:
+                # Turn on damping after creation, once the cloth has deformed.
+                properties = model.edge_bending_properties.numpy().copy()
+                properties[::2, 1] = 0.03
+                model.edge_bending_properties.assign(properties)
+            if step == 6 and device.is_cpu:
+                # A coupled view can override the edge count independently of its adjacency.
+                model.edge_count -= 1
+                test.assertIsNone(solver._prepare_hinge_anchor_angles(state))
+            if step == 7 and device.is_cpu:
+                model.edge_count += 1
+            if step == 7:
+                # Keep the group arrays but change their membership and order.
+                ids = np.arange(model.particle_count, dtype=np.int32)
+                model.particle_color_groups[0].assign(ids[::2])
+                model.particle_color_groups[1].assign(ids[1::2])
+            if step == 8:
+                state.particle_q = wp.clone(state.particle_q)
+                solver.particle_displacements = wp.clone(solver.particle_displacements)
+                model.tri_materials = wp.array(model.tri_materials.numpy() * 0.5, dtype=float, device=device)
+                # Replace one array inside the existing Warp adjacency struct.
+                solver.particle_adjacency.v_adj_tris_offsets = wp.zeros_like(
+                    solver.particle_adjacency.v_adj_tris_offsets
+                )
+            target = control.particle_target_q.numpy()
+            target[0, 2] += 0.001
+            control.particle_target_q.assign(target)
+            dt = 0.001 if step < 10 else 0.002
+            stream = (
+                wp.ScopedStream(alt_stream if step % 2 else wp.get_stream(device)) if device.is_cuda else nullcontext()
+            )
+            with stream:
+                if eager or step == 11:
+                    with wp.Tape():
+                        solver.step(state, dest, control, None, dt)
+                elif step == 12:
+                    with wp.ScopedCapture(device=device) as capture:
+                        solver.step(state, dest, control, None, dt)
+                    wp.capture_launch(capture.graph)
+                else:
+                    solver.step(state, dest, control, None, dt)
+            for field in (state.particle_q, dest.particle_q, dest.particle_qd, solver.particle_displacements):
+                snapshots.append(field.numpy().copy())
+            state, dest = dest, state
+        return snapshots
+
+    expected = rollout(True)
+    actual = rollout(False)
+    for reference, value in zip(expected, actual, strict=True):
+        np.testing.assert_array_equal(value, reference)
+
+
+add_function_test(TestSolverVBD, "test_elastic_sweep_live_inputs", _elastic_sweep_live_inputs, devices=devices)
 
 
 def _run_kinematic_steps(model, solver, steps, dt, indices, offset_per_step, control=None):
