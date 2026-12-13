@@ -597,7 +597,7 @@ class SolverXPBD(TendonStateMixin, SolverBase, CouplingInterface):
 
             if contact_f is not None:
                 contact_impulse = wp.zeros(contacts.rigid_contact_max, dtype=wp.spatial_vector, device=model.device)
-                # The contact solve writes every slot in each iteration.
+                # The contact solve writes every active slot in each iteration.
                 contact_impulse_iter = wp.empty(
                     contacts.rigid_contact_max, dtype=wp.spatial_vector, device=model.device
                 )

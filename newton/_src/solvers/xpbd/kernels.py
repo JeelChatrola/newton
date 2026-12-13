@@ -1843,7 +1843,6 @@ def _solve_body_contact_positions(
     body_m_inv: wp.array[float],
     body_I_inv: wp.array[wp.mat33],
     shape_body: wp.array[int],
-    contact_count: wp.array[int],
     contact_point0: wp.array[wp.vec3],
     contact_point1: wp.array[wp.vec3],
     contact_surface_velocity: wp.vec3,
@@ -1872,10 +1871,6 @@ def _solve_body_contact_positions(
         contact is active (it counts toward the per-body contact weighting),
         otherwise 0 with zero corrections.
     """
-
-    count = contact_count[0]
-    if tid >= count:
-        return wp.spatial_vector(), wp.spatial_vector(), 0
 
     shape_a = contact_shape0[tid]
     shape_b = contact_shape1[tid]
@@ -2138,6 +2133,8 @@ def solve_body_contact_positions(
 ):
     """Solve rigid contacts and scatter their corrections into per-body deltas with atomics."""
     tid = wp.tid()
+    if tid >= contact_count[0]:
+        return
     surface_velocity = wp.vec3(0.0)
     if contact_surface_velocity:
         surface_velocity = contact_surface_velocity[tid]
@@ -2149,7 +2146,6 @@ def solve_body_contact_positions(
         body_m_inv,
         body_I_inv,
         shape_body,
-        contact_count,
         contact_point0,
         contact_point1,
         surface_velocity,
@@ -2230,6 +2226,8 @@ def solve_body_contact_positions_per_contact(
     per body in a fixed order, so this path needs no atomics.
     """
     tid = wp.tid()
+    if tid >= contact_count[0]:
+        return
     surface_velocity = wp.vec3(0.0)
     if contact_surface_velocity:
         surface_velocity = contact_surface_velocity[tid]
@@ -2241,7 +2239,6 @@ def solve_body_contact_positions_per_contact(
         body_m_inv,
         body_I_inv,
         shape_body,
-        contact_count,
         contact_point0,
         contact_point1,
         surface_velocity,
