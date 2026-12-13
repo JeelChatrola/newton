@@ -1497,7 +1497,7 @@ def _align_shared_memory(size: int) -> int:
 
 
 def _estimate_cholesky_shared_memory(n_dofs: int) -> int:
-    """Estimate the complete tiled Cholesky shared-memory footprint [B]."""
+    """Budget for tiled factorization including the optional inverse [B]."""
     matrix_bytes = _align_shared_memory(4 * n_dofs * n_dofs)
     vector_bytes = _align_shared_memory(4 * n_dofs)
     return 3 * matrix_bytes + vector_bytes
@@ -14313,7 +14313,8 @@ def _get_crba_cholesky_kernel(n_dofs: int, device_arch: str, tile_threads: int =
             wp.tile_scatter_masked(H_tile, row, col, value, has_value)
 
         armature = wp.tile_load(R_group[group], shape=(dofs,), bounds_check=False)
-        L_tile = wp.tile_cholesky(wp.tile_diag_add(H_tile, armature))
+        L_tile = wp.tile_diag_add(H_tile, armature)
+        wp.tile_cholesky_inplace(L_tile)
         wp.tile_store(L_group[group], L_tile, bounds_check=False)
 
     name = f"crba_cholesky_{int(n_dofs)}_bd{int(tile_threads)}"
@@ -14345,9 +14346,10 @@ def _get_cholesky_inverse_tiled_kernel(n_dofs: int, device_arch: str, tile_threa
             return
         H_tile = wp.tile_load(H_group[group], shape=(dofs, dofs), bounds_check=False)
         armature_tile = wp.tile_load(R_group[group], shape=(dofs,), bounds_check=False)
-        identity_tile = wp.tile_load(identity, shape=(dofs, dofs), bounds_check=False)
-        L_tile = wp.tile_cholesky(wp.tile_diag_add(H_tile, armature_tile))
-        Hinv_tile = wp.tile_cholesky_solve(L_tile, identity_tile, "lower")
+        L_tile = wp.tile_diag_add(H_tile, armature_tile)
+        wp.tile_cholesky_inplace(L_tile)
+        Hinv_tile = wp.tile_load(identity, shape=(dofs, dofs), bounds_check=False)
+        wp.tile_cholesky_solve_inplace(L_tile, Hinv_tile)
         wp.tile_store(L_group[group], L_tile, bounds_check=False)
         wp.tile_store(Hinv_group[group], Hinv_tile, bounds_check=False)
 
@@ -15152,13 +15154,8 @@ def _get_cholesky_kernel(n_dofs: int, device_arch: str, tile_threads: int = 64) 
         H_tile = wp.tile_load(H_group[idx], shape=(TILE_DOF_LOCAL, TILE_DOF_LOCAL), bounds_check=False)
         armature = wp.tile_load(R_group[idx], shape=(TILE_DOF_LOCAL,), bounds_check=False)
 
-        # Add armature to diagonal
-        H_tile = wp.tile_diag_add(H_tile, armature)
-
-        # Compute Cholesky factorization
-        L_tile = wp.tile_cholesky(H_tile)
-
-        # Store result
+        L_tile = wp.tile_diag_add(H_tile, armature)
+        wp.tile_cholesky_inplace(L_tile)
         wp.tile_store(L_group[idx], L_tile)
 
     cholesky_tiled_template.__name__ = f"cholesky_tiled_{n_dofs}_bd{tile_threads}"
