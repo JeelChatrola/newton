@@ -4932,7 +4932,10 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
                     ],
                     device=self.model.device,
                 )
-                wp.utils.radix_sort_pairs(keys=keys, values=contact_cell_rows, count=node_count)
+                # Inactive rows use cell_count as the last key.
+                wp.utils.radix_sort_pairs(
+                    keys=keys, values=contact_cell_rows, count=node_count, end_bit=max(1, int(cell_count).bit_length())
+                )
                 wp.utils.array_scan(contact_cell_offsets, contact_cell_offsets, inclusive=True)
             collision_data = CollisionData(
                 collider_mat=scratch.collider_matrix,
@@ -5516,10 +5519,12 @@ class SolverImplicitMPM(SolverBase, CouplingInterface):
         else:
             raise RuntimeError("Unsupported strain basis for coloring")
 
+        # Colors are in [0, stencil_size**3). Keep the all-ones null color last.
         wp.utils.radix_sort_pairs(
             keys=colors,
             values=color_indices,
             count=colored_element_count,
+            end_bit=(stencil_size**3).bit_length(),
         )
 
         unique_colors = colors[colored_element_count:]
