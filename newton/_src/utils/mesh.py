@@ -343,6 +343,49 @@ def get_vertex_adjacent_tet_id_order(adjacency: MeshAdjacencyData, vertex: wp.in
     return adjacency.v_adj_tets[offset + tet * 2], adjacency.v_adj_tets[offset + tet * 2 + 1]
 
 
+def _undirected_edge_keys(v0: np.ndarray, v1: np.ndarray) -> np.ndarray:
+    """Pack int32 vertex pairs into int64 keys in signed lexicographic order."""
+    lower = np.minimum(v0, v1).astype(np.int64)
+    upper = np.maximum(v0, v1).astype(np.int64)
+    return (lower << 32) | (upper + (1 << 31))
+
+
+def _find_edges_in_bands(
+    edge_indices: np.ndarray, tri_indices: np.ndarray, next_vertices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Find first edge rows in a bounded dense band of sorted endpoint pairs."""
+    edge_count = len(edge_indices)
+    a, b = edge_indices[:, 2], edge_indices[:, 3]
+    lower = np.minimum(a, b)
+    base = int(lower.min())
+    if base < 0 or int(tri_indices.min()) < 0:
+        return None
+
+    deltas = np.maximum(a, b) - lower
+    width = int(deltas.max()) + 1
+    starts = int(lower.max()) - base + 1
+    table_size = starts * width
+    # Large vertex gaps make a direct lookup wasteful. Limit its extra storage
+    # to eight int32 values per edge and 64 MiB overall.
+    if table_size > min(8 * edge_count, 16_777_216):
+        return None
+
+    table = np.full(table_size, edge_count, dtype=np.int32)
+    indices = (lower - base) * width + deltas
+    np.minimum.at(table, indices, np.arange(edge_count, dtype=np.int32))
+
+    vertex_min = np.minimum(tri_indices, next_vertices)
+    slot_lower = vertex_min - base
+    slot_delta = np.maximum(tri_indices, next_vertices) - vertex_min
+    found = (slot_lower >= 0) & (slot_lower < starts) & (slot_delta < width)
+    # Only in-band slots can index the table.
+    lookup = np.where(found, slot_lower, 0) * width + np.where(found, slot_delta, 0)
+    candidates = table[lookup]
+    found &= candidates != edge_count
+    candidates[~found] = 0
+    return candidates, found
+
+
 class MeshAdjacency:
     """Connectivity tables of a soft (triangle) mesh, consumed by collision and the solvers.
 
@@ -414,7 +457,7 @@ class MeshAdjacency:
             tris = _numpy_int_rows(tri_indices, 3) if tri_indices is not None else np.empty((0, 3), dtype=np.int32)
             self.edge_tri_indices, self.tri_edge_indices = self._build_maps(self.edge_indices, tris)
         elif tri_indices is not None:
-            self.edge_indices, self.edge_tri_indices, self.tri_edge_indices = self._compute_edge_adjacency(tri_indices)
+            self.edge_indices, self.edge_tri_indices, self.tri_edge_indices = self._compute_edge_adjacency(self.indices)
         else:
             self.edge_indices = np.empty((0, 4), dtype=np.int32)
             self.edge_tri_indices = np.empty((0, 2), dtype=np.int32)
@@ -488,45 +531,41 @@ class MeshAdjacency:
 
         # Local edge slots are: (v0, v1 | opposite v2), (v1, v2 | opposite v0),
         # (v2, v0 | opposite v1).
-        entry_v0 = np.stack((tris[:, 0], tris[:, 1], tris[:, 2]), axis=1).reshape(-1)
-        entry_v1 = np.stack((tris[:, 1], tris[:, 2], tris[:, 0]), axis=1).reshape(-1)
-        entry_opposite = np.stack((tris[:, 2], tris[:, 0], tris[:, 1]), axis=1).reshape(-1)
-        entry_tri = np.repeat(np.arange(tri_count, dtype=np.int32), 3)
-        entry_slot = np.tile(np.arange(3, dtype=np.int32), tri_count)
+        entry_v0 = tris.reshape(-1)
+        entry_v1 = np.roll(tris, -1, axis=1).reshape(-1)
+        entry_opposite = np.roll(tris, 1, axis=1).reshape(-1)
+        keys = _undirected_edge_keys(entry_v0, entry_v1)
 
-        keys = np.stack((np.minimum(entry_v0, entry_v1), np.maximum(entry_v0, entry_v1)), axis=1)
-        _, first_entries, inverse = np.unique(keys, axis=0, return_index=True, return_inverse=True)
+        # Stable grouping preserves the incident faces' traversal order, including
+        # coincident faces and repeated slots of a degenerate triangle.
+        order = np.argsort(keys, kind="stable")
+        sorted_keys = keys[order]
+        starts = np.r_[0, np.flatnonzero(sorted_keys[1:] != sorted_keys[:-1]) + 1]
+        counts = np.diff(starts, append=len(order))
+        first = order[starts]
+        traversal = np.argsort(first)
+        edge_ids = np.empty(len(first), dtype=np.int32)
+        edge_ids[traversal] = np.arange(len(first), dtype=np.int32)
 
-        # np.unique returns keys sorted lexicographically. Remap to first-occurrence
-        # order so edge rows follow triangle traversal order.
-        first_order = np.argsort(first_entries, kind="stable")
-        edge_remap = np.empty(len(first_order), dtype=np.int32)
-        edge_remap[first_order] = np.arange(len(first_order), dtype=np.int32)
-        entry_edge = edge_remap[inverse]
+        tri_edge_indices = np.empty((tri_count, 3), dtype=np.int32)
+        tri_edge_indices.reshape(-1)[order] = np.repeat(edge_ids, counts)
 
-        edge_count = len(first_order)
-        edge_indices = np.full((edge_count, 4), -1, dtype=np.int32)
-        edge_tri_indices = np.full((edge_count, 2), -1, dtype=np.int32)
-        tri_edge_indices = np.full((tri_count, 3), -1, dtype=np.int32)
+        first = first[traversal]
+        edge_indices = np.full((len(first), 4), -1, dtype=np.int32)
+        edge_tri_indices = np.full((len(first), 2), -1, dtype=np.int32)
+        edge_indices[:, 0] = entry_opposite[first]
+        edge_indices[:, 2] = entry_v0[first]
+        edge_indices[:, 3] = entry_v1[first]
+        edge_tri_indices[:, 0] = tri_start + (first // 3).astype(np.int32)
 
-        fill_counts = np.zeros(edge_count, dtype=np.int32)
-        for entry_id, edge_ref in enumerate(entry_edge):
-            edge_id = int(edge_ref)
-            tri_edge_indices[entry_tri[entry_id], entry_slot[entry_id]] = edge_id
+        two_sided = counts > 1
+        second = order[starts[two_sided] + 1]
+        second_edges = edge_ids[two_sided]
+        edge_indices[second_edges, 1] = entry_opposite[second]
+        edge_tri_indices[second_edges, 1] = tri_start + (second // 3).astype(np.int32)
 
-            side = fill_counts[edge_id]
-            if side == 0:
-                edge_indices[edge_id, 0] = entry_opposite[entry_id]
-                edge_indices[edge_id, 2] = entry_v0[entry_id]
-                edge_indices[edge_id, 3] = entry_v1[entry_id]
-                edge_tri_indices[edge_id, 0] = tri_start + entry_tri[entry_id]
-            elif side == 1:
-                edge_indices[edge_id, 1] = entry_opposite[entry_id]
-                edge_tri_indices[edge_id, 1] = tri_start + entry_tri[entry_id]
-            else:
-                warnings.warn("Detected non-manifold edge", NewtonWarning, stacklevel=2)
-
-            fill_counts[edge_id] += 1
+        for _ in range(int(np.maximum(counts - 2, 0).sum())):
+            warnings.warn("Detected non-manifold edge", NewtonWarning, stacklevel=2)
 
         return edge_indices, edge_tri_indices, tri_edge_indices
 
@@ -547,31 +586,33 @@ class MeshAdjacency:
         if edge_count == 0 or tri_count == 0:
             return edge_tri_indices, tri_edge_indices
 
-        edges = edge_indices.astype(np.int64, copy=False)
-        tris = tri_indices.astype(np.int64, copy=False)
-
-        # Encode each undirected vertex pair as one key (min * stride + max) so edges and
-        # triangle sides can be matched with a single vectorized searchsorted.
-        stride = max(int(edges[:, 2:4].max()), int(tris.max())) + 1
-        edge_key = np.minimum(edges[:, 2], edges[:, 3]) * stride + np.maximum(edges[:, 2], edges[:, 3])
-
-        # Triangle local slots: slot k spans verts (k, k+1); the opposite vertex is (k+2).
-        nxt = np.roll(tris, -1, axis=1)
-        slot_key = np.minimum(tris, nxt) * stride + np.maximum(tris, nxt)  # (tri_count, 3)
-        slot_opp = np.roll(tris, -2, axis=1)  # (tri_count, 3)
-
-        # Map each slot key to its edge id; -1 where the pair is not a registered edge.
-        order = np.argsort(edge_key, kind="stable")
-        pos = np.clip(np.searchsorted(edge_key[order], slot_key), 0, edge_count - 1)
-        cand = order[pos]  # (tri_count, 3)
-        found = edge_key[cand] == slot_key
+        # Triangle local slots span vertices (k, k + 1), opposite vertex k + 2.
+        nxt = np.roll(tri_indices, -1, axis=1)
+        slot_opp = np.roll(tri_indices, -2, axis=1)
+        band_matches = None
+        if 1024 <= edge_count < (1 << 31) and 1024 <= tri_count < (1 << 31):
+            band_matches = _find_edges_in_bands(edge_indices, tri_indices, nxt)
+        if band_matches is None:
+            # Encode each undirected pair as one signed key for a sorted lookup.
+            edge_min = np.minimum(edge_indices[:, 2], edge_indices[:, 3]).astype(np.int64)
+            edge_max = np.maximum(edge_indices[:, 2], edge_indices[:, 3])
+            stride = max(int(edge_max.max()), int(tri_indices.max())) + 1
+            edge_key = edge_min * stride + edge_max
+            slot_min = np.minimum(tri_indices, nxt).astype(np.int64)
+            slot_key = slot_min * stride + np.maximum(tri_indices, nxt)
+            order = np.argsort(edge_key, kind="stable")
+            pos = np.clip(np.searchsorted(edge_key[order], slot_key), 0, edge_count - 1)
+            cand = order[pos]
+            found = edge_key[cand] == slot_key
+        else:
+            cand, found = band_matches
 
         # Link a slot to its candidate only if the opposite vertex matches a stored opposite
         # (o0 -> side 0, o1 -> side 1). Coincident or duplicated faces can match one side more
         # than once, so each side resolves to the first matching triangle in traversal order,
         # never reusing the triangle that holds side 0, as _compute_edge_adjacency does.
-        match0 = found & (slot_opp == edges[cand, 0])
-        match1 = found & (slot_opp == edges[cand, 1])
+        match0 = found & (slot_opp == edge_indices[cand, 0])
+        match1 = found & (slot_opp == edge_indices[cand, 1])
         tri_ids = np.broadcast_to(np.arange(tri_count, dtype=np.int32)[:, None], (tri_count, 3))
 
         # Reduce triangle ids directly: sorting every hit is unnecessary even when faces coincide.
