@@ -232,6 +232,27 @@ def _copy_variant_shape_bounds_kernel(
         bounds[shape, 1] = variant_bounds[variant_shape, 1]
 
 
+def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Group the rows that hold equal values in every column.
+
+    Args:
+        *columns: One-dimensional arrays of equal length, one entry per row.
+
+    Returns:
+        The index of the first row of each group, shape [group_count], and the
+        group of each row, shape [row_count].
+    """
+    order = np.lexsort(columns)
+    starts_group = np.zeros(len(order), dtype=bool)
+    starts_group[:1] = True
+    for column in columns:
+        sorted_column = column[order]
+        starts_group[1:] |= sorted_column[1:] != sorted_column[:-1]
+    groups = np.empty(len(order), dtype=np.intp)
+    groups[order] = np.cumsum(starts_group) - 1
+    return order[starts_group], groups
+
+
 def _pack_shape_pair_codes(shape_a: np.ndarray, shape_b: np.ndarray) -> np.ndarray:
     """Pack shape index pairs into ``int64`` codes ordered like canonical tuples.
 
@@ -2430,19 +2451,32 @@ class Model:
         shape_count = self.shape_count
         world_count_total = self.world_count + 1
 
-        self.bvh_shape_bounds = wp.empty((shape_count, 2), dtype=wp.vec3f, ndim=2, device=device)
+        shape_types = self.shape_type
+        sources = self.shape_source_ptr
+        shape_group = None
+        if (
+            device.is_cpu
+            and self.world_count > 1
+            and (self._mesh_keep_alive or self.heightfield_meshes or self.gaussians_data)
+        ):
+            # Replicas share local geometry. Reduce each source once per build so
+            # edits to the underlying points are still visible after a rebuild.
+            types_np, sources_np = shape_types.numpy(), sources.numpy()
+            first, shape_group = _group_rows(types_np, sources_np)
+            shape_types = wp.array(types_np[first], dtype=wp.int32, device=device, copy=False)
+            sources = wp.array(sources_np[first], dtype=wp.handle, device=device, copy=False)
+
+        bounds = wp.empty((len(sources), 2), dtype=wp.vec3f, device=device)
         wp.launch_tiled(
             kernel=compute_shape_local_bounds,
-            dim=shape_count,
+            dim=len(sources),
             block_dim=SHAPE_BOUNDS_BLOCK_DIM,
-            inputs=[
-                self.shape_type,
-                self.shape_source_ptr,
-                self.gaussians_data,
-                self.bvh_shape_bounds,
-            ],
+            inputs=[shape_types, sources, self.gaussians_data, bounds],
             device=device,
         )
+        if shape_group is not None:
+            bounds = wp.array(bounds.numpy()[shape_group], dtype=wp.vec3f, device=device, copy=False)
+        self.bvh_shape_bounds = bounds
 
         # Variant rows get a leaf if any variant shape they can hold would, whatever the opacity of the
         # one they hold now; ray queries skip rows that are empty or transparent at the last refit.

@@ -135,14 +135,18 @@ def test_tiled_local_bounds_rebuild(test: TestShapeBvhBounds, device: str):
     # shapes share one wp.Mesh; that is what lets the assign() below reach the convex shape too.
     convex_shape = builder.add_shape_convex_hull(body=-1, mesh=mesh)
 
+    worlds = newton.ModelBuilder()
+    worlds.replicate(builder, 3)
     with mock.patch.object(wp, "launch_tiled", wraps=wp.launch_tiled) as launch_tiled:
-        model = builder.finalize(device=device)
+        model = worlds.finalize(device=device)
 
     local_bounds_launches = [
         call for call in launch_tiled.call_args_list if call.kwargs.get("kernel") is compute_shape_local_bounds
     ]
     test.assertEqual(len(local_bounds_launches), 1)
     test.assertEqual(local_bounds_launches[0].kwargs["block_dim"], SHAPE_BOUNDS_BLOCK_DIM)
+    if model.device.is_cpu:
+        test.assertEqual(local_bounds_launches[0].kwargs["dim"], builder.shape_count)
 
     changed_vertices = vertices.copy()
     changed_vertices[num_points // 3] = (-8.0, 9.0, -10.0)
@@ -153,7 +157,8 @@ def test_tiled_local_bounds_rebuild(test: TestShapeBvhBounds, device: str):
     changed_bounds = (changed_vertices.min(axis=0), changed_vertices.max(axis=0))
     for shape, label in ((mesh_shape, "mesh"), (convex_shape, "convex")):
         with test.subTest(shape=label):
-            np.testing.assert_allclose(rebuilt_bounds[shape], changed_bounds, rtol=0.0, atol=0.0)
+            for world in range(model.world_count):
+                np.testing.assert_array_equal(rebuilt_bounds[world * builder.shape_count + shape], changed_bounds)
 
 
 add_function_test(TestShapeBvhBounds, "test_tiled_local_bounds", test_tiled_local_bounds, devices=get_test_devices())

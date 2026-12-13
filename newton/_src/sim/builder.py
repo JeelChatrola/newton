@@ -117,7 +117,7 @@ from .graph_coloring import (
     construct_particle_graph,
 )
 from .joint_mimic import _SUPPORTED_JOINT_TYPES
-from .model import Model, _pack_shape_pair_codes
+from .model import Model, _group_rows, _pack_shape_pair_codes
 from .rod import Rod
 from .shape_contact_pairs import _ShapeContactPairs
 from .tendon import TendonGuide, TendonGuideFlags, TendonGuideType
@@ -178,27 +178,6 @@ def _as_vec3(value: Vec3) -> wp.vec3:
 def _as_quat(value: Quat) -> wp.quat:
     """Return ``value`` as a ``wp.quat``, skipping the conversion if it already is one."""
     return value if isinstance(value, wp.quat) else wp.quat(*value)
-
-
-def _group_rows(*columns: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Group the rows that hold equal values in every column.
-
-    Args:
-        *columns: One-dimensional arrays of equal length, one entry per row.
-
-    Returns:
-        The index of the first row of each group, shape [group_count], and the
-        group of each row, shape [row_count].
-    """
-    order = np.lexsort(columns)
-    starts_group = np.zeros(len(order), dtype=bool)
-    starts_group[:1] = True
-    for column in columns:
-        sorted_column = column[order]
-        starts_group[1:] |= sorted_column[1:] != sorted_column[:-1]
-    groups = np.empty(len(order), dtype=np.intp)
-    groups[order] = np.cumsum(starts_group) - 1
-    return order[starts_group], groups
 
 
 def _validate_opacity(value: Any, value_name: str) -> float:
