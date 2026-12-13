@@ -163,15 +163,16 @@ def fk_accum(
     body_q[problem_idx, joint_child[local_joint_idx]] = Xw
 
 
-@wp.kernel
-def compute_costs(
-    residuals: wp.array2d[wp.float32],
-    num_residuals: int,
-    costs: wp.array[wp.float32],
-):
-    problem_idx = wp.tid()
+@wp.func
+def _residual_cost(residuals: wp.array2d[wp.float32], problem_idx: int, num_residuals: int) -> float:
     cost = float(0.0)
     for i in range(num_residuals):
         r = residuals[problem_idx, i]
         cost += r * r
-    costs[problem_idx] = cost
+    return cost
+
+
+@wp.kernel
+def compute_costs(residuals: wp.array2d[wp.float32], num_residuals: int, costs: wp.array[wp.float32]):
+    problem_idx = wp.tid()
+    costs[problem_idx] = _residual_cost(residuals, problem_idx, num_residuals)
