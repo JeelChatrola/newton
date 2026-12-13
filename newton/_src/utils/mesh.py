@@ -1520,11 +1520,6 @@ def create_mesh_capsule(
     compute_uvs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Create a closed capsule with shared equator rings and single pole vertices."""
-    positions = []
-    normals = [] if compute_normals else None
-    uvs = [] if compute_uvs else None
-    indices = []
-
     if up_axis not in (0, 1, 2):
         raise ValueError("up_axis must be between 0 and 2")
     if segments < 3:
@@ -1532,55 +1527,54 @@ def create_mesh_capsule(
     if radius < 0.0 or half_height < 0.0:
         raise ValueError("radius and half_height must be nonnegative")
 
-    x_dir, y_dir, z_dir = ((1, 2, 0), (0, 1, 2), (2, 0, 1))[up_axis]
+    # Share the equator when the cylinder has zero height.
+    cap_segments = segments // 2
+    theta = np.array([i * np.pi / (2 * cap_segments) for i in range(1, cap_segments)])
+    phi = np.array([j * 2 * np.pi / segments for j in range(segments)])
+    equators = 2 if half_height > 0.0 else 1
+    sin_theta, cos_theta = np.sin(theta), np.cos(theta)
+    radii = np.concatenate((sin_theta, np.ones(equators), cos_theta))
+    heights = np.concatenate((cos_theta, np.zeros(equators), -sin_theta))
 
-    def add_vertex(x: float, y: float, z: float, offset: float) -> None:
-        normal = np.array((x, y, z), dtype=np.float32)[[x_dir, y_dir, z_dir]]
-        pos = radius * normal
-        pos[up_axis] += offset
-        positions.append(pos.tolist())
-        if compute_normals:
-            normals.append(normal.tolist())
-        if compute_uvs:
-            # Preserve the existing seam-free projected UV convention.
-            uvs.append([y * 0.5 + 0.5, z * 0.5 + 0.5])
+    bottom = 1 + len(radii) * len(phi)
+    directions = np.empty((bottom + 1, 3), dtype=np.float64)
+    directions[0] = (0.0, 1.0, 0.0)
+    directions[bottom] = (0.0, -1.0, 0.0)
+    rings = directions[1:bottom].reshape(-1, segments, 3)
+    rings[..., 0] = radii[:, None] * np.sin(phi)
+    rings[..., 1] = heights[:, None]
+    rings[..., 2] = radii[:, None] * np.cos(phi)
 
-    add_vertex(0.0, 1.0, 0.0, half_height)
-    cap_segments = max(1, segments // 2)
-    profile = []
-    for i in range(1, cap_segments):
-        theta = i * np.pi / (2 * cap_segments)
-        profile.append((np.sin(theta), np.cos(theta), half_height))
-    profile.append((1.0, 0.0, half_height))
-    if half_height > 0.0:
-        profile.append((1.0, 0.0, -half_height))
-    for i in range(1, cap_segments):
-        theta = i * np.pi / (2 * cap_segments)
-        profile.append((np.cos(theta), -np.sin(theta), -half_height))
-    for ring_radius, y, offset in profile:
-        for j in range(segments):
-            phi = j * 2 * np.pi / segments
-            add_vertex(ring_radius * np.sin(phi), y, ring_radius * np.cos(phi), offset)
-    bottom = len(positions)
-    add_vertex(0.0, -1.0, 0.0, -half_height)
+    # Project UVs before permuting axes. Positions use the rounded normal.
+    uvs = (directions[:, 1:] * 0.5 + 0.5).astype(np.float32) if compute_uvs else None
+    axes = ((1, 2, 0), (0, 1, 2), (2, 0, 1))[up_axis]
+    normals = np.ascontiguousarray(directions[:, axes], dtype=np.float32)
+    positions = radius * normals
+    split = 1 + cap_segments * segments
+    # Match scalar addition, including NumPy 1.x promotion of Python floats.
+    offsets = np.empty(bottom + 1, dtype=np.result_type(positions[0, up_axis], half_height))
+    offsets[:split] = half_height
+    offsets[split:] = -half_height
+    positions[:, up_axis] += offsets
 
-    for j in range(segments):
-        next_j = (j + 1) % segments
-        indices.extend((0, 1 + j, 1 + next_j))
-        for ring in range(len(profile) - 1):
-            upper = 1 + ring * segments
-            lower = upper + segments
-            indices.extend((upper + j, lower + j, upper + next_j))
-            indices.extend((lower + j, lower + next_j, upper + next_j))
-        last = 1 + (len(profile) - 1) * segments
-        indices.extend((last + j, bottom, last + next_j))
+    # Each longitude runs from pole to pole, closing onto the first at the seam.
+    current = np.arange(1, bottom, dtype=np.uint32).reshape(-1, segments).T
+    following = np.empty_like(current)
+    following[:-1] = current[1:]
+    following[-1] = current[0]
+    triangles = np.empty((segments, 2 * len(radii), 3), dtype=np.uint32)
+    triangles[:, 0, 0] = 0
+    triangles[:, 0, 1] = current[:, 0]
+    triangles[:, 0, 2] = following[:, 0]
+    triangles[:, 1::2, 0] = current
+    triangles[:, 1:-1:2, 1] = current[:, 1:]
+    triangles[:, -1, 1] = bottom
+    triangles[:, 1::2, 2] = following
+    triangles[:, 2::2, 0] = current[:, 1:]
+    triangles[:, 2::2, 1] = following[:, 1:]
+    triangles[:, 2::2, 2] = following[:, :-1]
 
-    return (
-        np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
-        None if normals is None else np.asarray(normals, dtype=np.float32),
-        None if uvs is None else np.asarray(uvs, dtype=np.float32),
-    )
+    return positions.astype(np.float32, copy=False), triangles.ravel(), normals if compute_normals else None, uvs
 
 
 def create_mesh_cone(
