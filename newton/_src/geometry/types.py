@@ -1251,8 +1251,16 @@ class Mesh:
     def _get_local_bounds(self) -> tuple[np.ndarray, np.ndarray]:
         """Return the cached lower and upper corners [m] of the vertex AABB, as float64 arrays."""
         if self._local_bounds is None:
-            vertices = np.asarray(self._vertices, dtype=np.float64)
-            self._local_bounds = (vertices.min(axis=0), vertices.max(axis=0))
+            # Reduce contiguous coordinate columns and widen only the six extrema.
+            vertices = np.asfortranarray(self._vertices)
+            lower = vertices.min(axis=0).astype(np.float64)
+            upper = vertices.max(axis=0).astype(np.float64)
+            # Reduction order can affect the sign of a zero or the payload of a NaN.
+            has_zero = not lower.all() or not upper.all()
+            if np.isnan(lower).any() or (has_zero and np.any((vertices == 0) & np.signbit(vertices))):
+                vertices = np.asarray(self._vertices, dtype=np.float64)
+                lower, upper = vertices.min(axis=0), vertices.max(axis=0)
+            self._local_bounds = (lower, upper)
         return self._local_bounds
 
     @property
