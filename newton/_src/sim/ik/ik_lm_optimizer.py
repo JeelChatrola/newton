@@ -786,23 +786,15 @@ class IKOptimizerLM:
             JtJ = wp.tile_zeros(shape=(DOF, DOF), dtype=wp.float32)
             wp.tile_matmul(Jt, J, JtJ)
 
-            diag = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-            for i in range(DOF):
-                diag[i] = lam
+            diag = wp.tile_full(shape=(DOF,), value=lam)
             A = wp.tile_diag_add(JtJ, diag)
-            g = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-            tmp2d = wp.tile_zeros(shape=(DOF, 1), dtype=wp.float32)
-            wp.tile_matmul(Jt, r, tmp2d)
-            for i in range(DOF):
-                g[i] = tmp2d[i, 0]
+            g = wp.tile_reshape(wp.tile_matmul(Jt, r), shape=(DOF,))
 
             rhs = wp.tile_map(wp.neg, g)
             L = wp.tile_cholesky(A)
             delta = wp.tile_cholesky_solve(L, rhs)
             wp.tile_store(dq_dof[row], delta)
-            lambda_delta = wp.tile_zeros(shape=(DOF,), dtype=wp.float32)
-            for i in range(DOF):
-                lambda_delta[i] = lam * delta[i]
+            lambda_delta = wp.tile_map(wp.mul, delta, lam)
 
             diff = wp.tile_map(wp.sub, lambda_delta, g)
             prod = wp.tile_map(wp.mul, delta, diff)
