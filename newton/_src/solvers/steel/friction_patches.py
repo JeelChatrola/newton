@@ -1496,6 +1496,10 @@ class _FrictionPatchState:
         self._history_snapshot = None
         if not enabled:
             return
+        # The high half of each key holds a body or static shape ID. Include
+        # the missing-shape ID and one more bit to sort INT64_MAX last.
+        max_id = int(model.body_count) + model.shape_body.shape[0] + 1
+        self._sort_bits = min(64, 32 + max_id.bit_length() + 1)
         self.body_world = model.body_world
         self.body_radius = wp.zeros(model.body_count, dtype=float, device=device)
         self._refresh_body_radius(model)
@@ -1641,7 +1645,7 @@ class _FrictionPatchState:
             ],
             device=model.device,
         )
-        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity)
+        wp.utils.radix_sort_pairs(self.current.keys, self.current.indices, self.capacity, end_bit=self._sort_bits)
         if frozen_bodies is not None:
             wp.launch(
                 _check_frozen_carry,

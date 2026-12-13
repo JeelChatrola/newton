@@ -868,6 +868,12 @@ class DeviceTorsionPreparation:
         self.propagation = bool(solver._propagation_torsion_rows)
         self.host_last_row = int(self.propagation and solver._propagation_colored)
         self.families = 2 if self.propagation else 1
+        # Sort only the bits occupied by (family, world, contact) or
+        # (family, world, signed owner, ineligible), plus a bit for INT64_MAX.
+        segments = self.families * int(solver._world_count)
+        max_key = segments * (int(self.capacity) + 1) - 1
+        self._sort_bits = min(64, max_key.bit_length() + 1)
+        self._patch_sort_bits = min(64, (segments - 1).bit_length() + 33 + 1)
         propagation_shape = (solver._world_count, solver._propagation_max_constraints) if self.propagation else (1, 1)
         w.propagation_row_contact = wp.full(propagation_shape, -1, dtype=int, device=device)
         w.planned_count = wp.zeros(solver._world_count, dtype=int, device=device)
@@ -1100,9 +1106,9 @@ class DeviceTorsionPreparation:
         )
         if patches and self.patch_segments:
             wp.launch(_patch_keys, dim=self.capacity, inputs=[s._world_count, w], device=device)
-            wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity)
+            wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity, end_bit=self._sort_bits)
             # Stable sort keeps contact order inside each patch segment.
-            wp.utils.radix_sort_pairs(w.patch_keys, w.patch_indices, self.capacity)
+            wp.utils.radix_sort_pairs(w.patch_keys, w.patch_indices, self.capacity, end_bit=self._patch_sort_bits)
             wp.launch(
                 _group_patches,
                 dim=self.capacity,
@@ -1137,7 +1143,7 @@ class DeviceTorsionPreparation:
                 device=device,
             )
         else:
-            wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity)
+            wp.utils.radix_sort_pairs(w.keys, w.indices, self.capacity, end_bit=self._sort_bits)
             wp.launch(
                 _group_world,
                 dim=self.families * s._world_count,
