@@ -320,6 +320,9 @@ class CustomAttribute:
         if self.dtype is str:
             return [self.default] * count
 
+        if count == 0:
+            return wp.empty(0, dtype=self.dtype, requires_grad=requires_grad, device=device)
+
         if isinstance(self.default, (list, tuple, np.ndarray)):
             arr = [self.default] * count
             return wp.array(arr, dtype=self.dtype, requires_grad=requires_grad, device=device)
