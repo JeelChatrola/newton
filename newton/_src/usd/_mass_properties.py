@@ -267,7 +267,7 @@ class _UsdMassProperties:
             return local_rot
 
         local_rot_wp = usd.value_to_warp(local_rot)
-        corrected_rot = wp.mul(local_rot_wp, quat_between_axes(Axis.Z, axis))
+        corrected_rot = local_rot_wp * quat_between_axes(Axis.Z, axis)
         return Gf.Quatf(
             float(corrected_rot[3]),
             float(corrected_rot[0]),

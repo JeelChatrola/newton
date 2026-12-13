@@ -15,6 +15,26 @@ from newton.tests.unittest_utils import requires
 
 @requires("pxr.Usd")
 class TestUsdTransforms(unittest.TestCase):
+    def test_import_decomposition_matches_warp_host(self):
+        """Keep the component rounding of Warp's host decomposition, including singular axes."""
+        from newton._src.usd.utils import _decompose_float32_matrix  # noqa: PLC0415
+
+        rng = np.random.default_rng(77321)
+        matrices = rng.normal(size=(128, 4, 4)).astype(np.float32)
+        matrices[::2, :3, 2] = 0.0
+        matrices[::3, :3, :3] *= np.float32(1.0e-17)
+        matrices[::7, :3, :3] *= np.float32(1.0e16)
+        matrices[0, 0, 1] = np.finfo(np.float32).smallest_subnormal
+        matrices[0, 1, 1] = np.float32(1.0e17)
+        for matrix in matrices:
+            value = wp.mat44.from_buffer_copy(matrix)
+            expected = wp.transform_decompose(value)
+            with np.errstate(all="raise"):
+                actual = _decompose_float32_matrix(value)
+            for item, reference in zip(actual, expected, strict=True):
+                self.assertIs(type(item), type(reference))
+                self.assertEqual(bytes(item), bytes(reference))
+
     def test_scale_does_not_decompose_rotation(self):
         """Extract scale without constructing and decomposing an unused rotation."""
         from pxr import Gf, Usd, UsdGeom
