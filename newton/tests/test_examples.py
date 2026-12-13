@@ -1327,7 +1327,14 @@ add_example_test(
 
 
 class TestIKExamples(unittest.TestCase):
-    pass
+    def test_cube_stacking_deterministic_kernels(self):
+        """Compile both task kernels under run-to-run determinism without building the MuJoCo scene."""
+        from newton.examples.ik import example_ik_cube_stacking as stacking  # noqa: PLC0415
+
+        mode = wp.get_module_options(module=stacking)["deterministic"]
+        self.addCleanup(wp.set_module_options, {"deterministic": mode}, module=stacking)
+        wp.set_module_options({"deterministic": wp.DeterministicMode.RUN_TO_RUN}, module=stacking)
+        wp.load_module(module=stacking, device="cpu")
 
 
 add_example_test(

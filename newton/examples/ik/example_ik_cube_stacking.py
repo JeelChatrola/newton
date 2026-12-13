@@ -79,10 +79,12 @@ def set_target_pose_kernel(
     cube_body_index = task_object[idx]
     cube_index = cube_body_index - robot_body_count
 
-    task_time_elapsed[tid] += task_dt
+    # Each thread owns one world's task state.
+    elapsed = task_time_elapsed[tid] + task_dt
+    task_time_elapsed[tid] = elapsed
 
     # Interpolation parameter t between 0 and 1
-    t = wp.min(1.0, task_time_elapsed[tid] / task_time_soft_limit)
+    t = wp.min(1.0, elapsed / task_time_soft_limit)
 
     # Get the end-effector position and rotation at the start of the task
     ee_body_id = tid * num_bodies_per_world + ee_index
@@ -180,10 +182,10 @@ def advance_task_kernel(
         task_time_elapsed[tid] >= task_time_soft_limit
         and pos_err < 0.001
         and rot_err < 0.5
-        and task_idx[tid] < wp.len(task_time_soft_limits) - 1
+        and idx < wp.len(task_time_soft_limits) - 1
     ):
         # Advance to the next task
-        task_idx[tid] += 1
+        task_idx[tid] = idx + 1
         task_time_elapsed[tid] = 0.0
 
         body_id_start = tid * num_bodies_per_world
