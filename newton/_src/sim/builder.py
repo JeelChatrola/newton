@@ -4209,7 +4209,9 @@ class ModelBuilder:
                     xforms = [None] * copy_count
                 else:
                     offsets = compute_world_offsets(copy_count, spacing, self.up_axis)
-                    xforms = [wp.transform(offset, wp.quat_identity()) for offset in offsets]
+                    placements = np.tile(_IDENTITY_TRANSFORM, (copy_count, 1))
+                    placements[:, :3] = offsets
+                    xforms = placements
             if label_prefixes is None:
                 label_prefixes = [None] * copy_count
 
@@ -4221,8 +4223,8 @@ class ModelBuilder:
                 self._merge_builder_copies(builder, worlds, xforms, label_prefixes, array_backed=True)
 
             if separate_worlds:
-                gravity = tuple(builder._gravity_as_vector())
-                self.world_gravity.extend(wp.vec3(*gravity) for _ in range(copy_count))
+                gravity = wp.vec3(*builder._gravity_as_vector())
+                self.world_gravity.extend(wp.vec3.from_buffer_copy(gravity) for _ in range(copy_count))
                 self.world_count += copy_count
             else:
                 self._adopt_builder_gravity(builder)
@@ -4289,7 +4291,7 @@ class ModelBuilder:
         self,
         builder: ModelBuilder,
         worlds: Sequence[int],
-        xforms: Sequence[Transform | None],
+        xforms: Sequence[Transform | None] | np.ndarray,
         label_prefixes: Sequence[str | None],
         array_backed: bool = False,
     ) -> None:
@@ -4302,24 +4304,22 @@ class ModelBuilder:
 
         worlds = np.asarray(worlds, dtype=np.int64)
 
-        def normalize_xform(xform: Transform | None) -> wp.transform | None:
-            if xform is None:
-                return None
-            xform = wp.transform(*xform)
-            # Identity behaves as None: it is excluded from moved_copies, which keeps copies
-            # bit-exact (identity transform_mul round-trips are not exact for free-root joint_q).
-            return None if np.array_equal(np.asarray(xform), _IDENTITY_TRANSFORM) else xform
-
-        xforms = [normalize_xform(xform) for xform in xforms]
-        # Copies with a non-identity transform, as copy indices and (N, 7) float32 rows.
-        moved_copies = np.asarray([i for i, xform in enumerate(xforms) if xform is not None], dtype=np.int64)
-        moved_xforms = pack_transforms([xform for xform in xforms if xform is not None])
-        # Moved copies whose rotation is not the identity; only these rotate velocities.
+        # Keep placements in the same float32 rows consumed by the batched transform
+        # helpers. Identity copies retain their exact original poses and velocities.
+        if isinstance(xforms, np.ndarray) and xforms.shape == (copy_count, 7) and xforms.dtype.kind == "f":
+            copy_xforms = xforms.astype(np.float32, copy=True)
+        else:
+            copy_xforms = np.tile(_IDENTITY_TRANSFORM, (copy_count, 1))
+            given = [i for i, xform in enumerate(xforms) if xform is not None]
+            if given:
+                copy_xforms[given] = pack_transforms([xforms[i] for i in given])
+        moved = np.any(copy_xforms != _IDENTITY_TRANSFORM, axis=1)
+        copy_xforms[~moved] = _IDENTITY_TRANSFORM
+        moved_copies = np.flatnonzero(moved)
+        moved_xforms = copy_xforms[moved_copies]
         rotated = ~np.all(moved_xforms[:, 3:] == _IDENTITY_ROTATION, axis=1)
         translations_only = not np.any(rotated)
-        offsets = np.asarray(
-            [np.zeros(3, dtype=np.float32) if xform is None else xform.p for xform in xforms], dtype=np.float32
-        )
+        offsets = copy_xforms[:, :3]
 
         def source_list(attr: str) -> list:
             values = getattr(builder, attr)
@@ -4346,7 +4346,18 @@ class ModelBuilder:
             rotated_rows = rows[rotated_copies].astype(np.float32, copy=False)
             rows[rotated_copies] = quat_rotate_rows(moved_xforms[rotated, None, 3:], rotated_rows)
 
-        counts = self._builder_merge_counts(builder)
+        # A distinct, previously replicated template may already have packed
+        # columns. Subclasses can override attribute or count access.
+        source_arrays = (
+            builder._array_backed_attributes
+            if array_backed and type(builder) is ModelBuilder and builder is not self
+            else {}
+        )
+        if source_arrays:
+            with builder._raw_array_access():
+                counts = self._builder_merge_counts(builder)
+        else:
+            counts = self._builder_merge_counts(builder)
         self._validate_builder_merge(builder, set(counts))
         # Values can change without a schema change, so check them before copying entities.
         for full_key, attr in builder.custom_attributes.items():
@@ -4359,40 +4370,52 @@ class ModelBuilder:
         self._copy_shape_filters(builder, worlds, start_arrays["shape"])
 
         array_starts = {}
+        packed_source = {}
+
+        def source_column(name: str) -> Sequence[Any] | np.ndarray:
+            return packed_source[name] if name in packed_source else getattr(builder, name)
+
         if array_backed:
             for attr, warp_dtype in _ARRAY_BACKED_ATTRIBUTE_DTYPES.items():
                 spec = attribute_specs.get(attr)
                 if spec is None or spec.compaction_policy != "generic":
                     continue
                 prefix_values = getattr(self, attr)
-                source_values = getattr(builder, attr)
-                if len(prefix_values) == 0 and len(source_values) == 0:
+                source_storage = source_arrays.get(attr)
+                if source_storage is not None:
+                    data, descriptor = source_storage
+                    source_values = _packed_array_backed_list(data, descriptor)
+                    packed_source[attr] = source_values
+                else:
+                    source_values = getattr(builder, attr)
+                prefix_count = len(prefix_values)
+                source_count = len(source_values)
+                if not prefix_count and not source_count:
                     continue
 
-                prefix = np.asarray(prefix_values)
-                source = np.asarray(source_values)
-                populated = [values for values in (prefix, source) if len(values) > 0]
                 scalar_dtype = getattr(warp_dtype, "_wp_scalar_type_", warp_dtype)
-                numpy_dtype = np.result_type(wp.dtype_to_numpy(scalar_dtype), *(values.dtype for values in populated))
-                shaped = source if len(source) > 0 else prefix
-                element_shape = shaped.shape[1:] if shaped.ndim > 1 else ()
-                existing = self._array_backed_attributes.get(attr)
-                if len(source_values) > 0:
-                    descriptor = _describe_array_backed_list(source_values[0])
-                elif existing is not None:
-                    descriptor = existing[1]
+                dtypes = [wp.dtype_to_numpy(scalar_dtype)]
+                if prefix_count:
+                    prefix = np.asarray(prefix_values)
+                    dtypes.append(prefix.dtype)
+                    element_shape = prefix.shape[1:]
+                if source_count:
+                    source = np.asarray(source_values)
+                    dtypes.append(source.dtype)
+                    element_shape = source.shape[1:]
+                    if source_storage is None:
+                        descriptor = _describe_array_backed_list(source_values[0])
                 else:
-                    descriptor = _describe_array_backed_list(prefix_values[0])
-
-                prefix = np.asarray(prefix, dtype=numpy_dtype)
-                source = np.asarray(source, dtype=numpy_dtype)
-                prefix = prefix.reshape((-1, *element_shape))
-                source = source.reshape((-1, *element_shape))
-                values = np.empty((len(prefix) + copy_count * len(source), *element_shape), dtype=numpy_dtype)
-                values[: len(prefix)] = prefix
-                values[len(prefix) :].reshape((copy_count, len(source), *element_shape))[:] = source
+                    existing = self._array_backed_attributes.get(attr)
+                    descriptor = existing[1] if existing is not None else _describe_array_backed_list(prefix_values[0])
+                dtype = np.result_type(*dtypes)
+                values = np.empty((prefix_count + copy_count * source_count, *element_shape), dtype=dtype)
+                if prefix_count:
+                    values[:prefix_count] = prefix.reshape((prefix_count, *element_shape))
+                if source_count:
+                    values[prefix_count:].reshape((copy_count, source_count, *element_shape))[:] = source
                 self._set_array_backed_attribute(attr, values, descriptor)
-                array_starts[attr] = len(prefix)
+                array_starts[attr] = prefix_count
 
         muscle_point_base = array_starts.get("muscle_bodies", len(self.muscle_bodies))
         start_arrays["muscle_point"] = muscle_point_base + copy_range * len(builder.muscle_bodies)
@@ -4423,8 +4446,8 @@ class ModelBuilder:
                     if spec["kind"] == DeformableVisualMesh.Kind.BODY and np.any(parents < 0):
                         # World-fixed vertices need the same placement as static shapes.
                         local = np.array(spec["local_offsets"], dtype=np.float32, copy=True)
-                        if xforms[copy_index] is not None:
-                            xform = np.asarray(xforms[copy_index], dtype=np.float32)
+                        if moved[copy_index]:
+                            xform = copy_xforms[copy_index]
                             fixed = parents < 0
                             local[fixed] = quat_rotate_rows(xform[3:], local[fixed]) + xform[:3]
                         merged["local_offsets"] = local
@@ -4453,7 +4476,7 @@ class ModelBuilder:
         attribute_specs.pop("particle_q")
         if counts["particle"]:
             self.particle_max_velocity = builder.particle_max_velocity
-            particle_q = np.tile(np.asarray(builder.particle_q, dtype=np.float32), (copy_count, 1))
+            particle_q = np.tile(np.asarray(source_column("particle_q"), dtype=np.float32), (copy_count, 1))
             if not translations_only:
                 rotate_copies(particle_q)
             particle_q += np.repeat(offsets, counts["particle"], axis=0)
@@ -4465,7 +4488,7 @@ class ModelBuilder:
         if not translations_only:
             # tet_poses stores inverse(Dm), which becomes inverse(Dm) R^T: its rows rotate like vectors.
             for attr, warp_type in (("particle_qd", wp.vec3f), ("tet_poses", wp.mat33f)):
-                source = getattr(builder, attr)
+                source = source_column(attr)
                 if len(source) == 0:
                     continue
                 attribute_specs.pop(attr)
@@ -4506,7 +4529,7 @@ class ModelBuilder:
         if "shape_transform" not in array_starts:
             self.shape_transform.extend(source_list("shape_transform") * copy_count)
         if counts["shape"] and len(moved_copies):
-            static_shapes = np.flatnonzero(np.asarray(builder.shape_body, dtype=np.int64) == -1)
+            static_shapes = np.flatnonzero(np.asarray(source_column("shape_body"), dtype=np.int64) == -1)
             if len(static_shapes):
                 source = pack_transforms([builder.shape_transform[shape] for shape in static_shapes.tolist()])
                 transformed = transform_multiply_rows(moved_xforms[:, None], source[None])
@@ -4536,25 +4559,23 @@ class ModelBuilder:
             if world_guides.size == 0 or (not is_offset and translations_only):
                 continue
             source_vectors = np.asarray(getattr(builder, name), dtype=np.float32)[world_guides]
-            for world_index, xform in enumerate(xforms):
-                if xform is None:
-                    continue
+            for world_index, xform in zip(moved_copies.tolist(), moved_xforms, strict=True):
                 transformed = source_vectors.copy()
                 if not translations_only:
-                    rotate_vectors(xform.q, transformed)
+                    rotate_vectors(xform[3:], transformed)
                 if is_offset:
-                    transformed += np.asarray(xform.p, dtype=np.float32)
+                    transformed += xform[:3]
                 targets = start + world_index * counts["tendon_guide"] + world_guides
                 for target, vector in zip(targets, transformed.tolist(), strict=True):
                     values[target] = tuple(vector)
 
-        for body_start, shape_start in zip(body_starts, shape_starts, strict=True):
+        for body_start, shape_start in zip(body_starts.tolist(), shape_starts.tolist(), strict=True):
             for body, shapes in builder.body_shapes.items():
-                translated_shapes = [shape + int(shape_start) for shape in shapes]
+                translated_shapes = [shape + shape_start for shape in shapes]
                 if body == -1:
                     self.body_shapes[-1].extend(translated_shapes)
                 else:
-                    self.body_shapes[body + int(body_start)] = translated_shapes
+                    self.body_shapes[body + body_start] = translated_shapes
             # Copies share the variant sets by identity.
             for body, body_variants in builder._body_variants.items():
                 shifted = body_variants.shifted(int(shape_start))
@@ -4574,16 +4595,16 @@ class ModelBuilder:
         joint_X_p_start = array_starts.get("joint_X_p", int(bases["joint"]))
         if "joint_X_p" not in array_starts:
             self.joint_X_p.extend(source_list("joint_X_p") * copy_count)
-        joint_q_source = np.asarray(builder.joint_q, dtype=np.float32)
+        joint_q_source = np.asarray(source_column("joint_q"), dtype=np.float32)
         joint_q = np.tile(joint_q_source, copy_count)
         # joint_qd is parent-frame. Free-root twists use the same rotation as joint_q
         # (xform conjugated by joint_X_p). Other joint velocities are unchanged.
-        joint_qd_source = np.asarray(builder.joint_qd, dtype=np.float32)
+        joint_qd_source = np.asarray(source_column("joint_qd"), dtype=np.float32)
         joint_qd = np.tile(joint_qd_source, copy_count)
         # float64 keeps the targets of joints that are not moved exact.
-        joint_target_q_source = np.asarray(builder.joint_target_q, dtype=np.float64)
+        joint_target_q_source = np.asarray(source_column("joint_target_q"), dtype=np.float64)
         joint_target_q = np.tile(joint_target_q_source, copy_count)
-        joint_target_qd = np.tile(np.asarray(builder.joint_target_qd, dtype=np.float64), copy_count)
+        joint_target_qd = np.tile(np.asarray(source_column("joint_target_qd"), dtype=np.float64), copy_count)
         if counts["joint"] and len(moved_copies):
             joint_types = np.asarray(builder.joint_type, dtype=np.int64)
             joint_parents = np.asarray(builder.joint_parent, dtype=np.int64)
@@ -4628,11 +4649,9 @@ class ModelBuilder:
             elif len(values):
                 getattr(self, attr).extend(values.tolist())
 
-        for copy_index, joint_start in enumerate(joint_starts.tolist()):
-            body_start = int(body_starts[copy_index])
-            for joint, (parent, child) in enumerate(
-                zip(builder.joint_parent, builder.joint_child, strict=True), start=int(joint_start)
-            ):
+        joint_links = list(zip(builder.joint_parent, builder.joint_child, strict=True))
+        for body_start, joint_start in zip(body_starts.tolist(), joint_starts.tolist(), strict=True):
+            for joint, (parent, child) in enumerate(joint_links, start=joint_start):
                 new_parent = parent + body_start if parent != -1 else -1
                 new_child = child + body_start
                 self.joint_parents.setdefault(new_child, []).append((new_parent, joint))
@@ -4640,7 +4659,7 @@ class ModelBuilder:
 
         attribute_specs.pop("body_q")
         if counts["body"]:
-            body_q_source = pack_transforms(builder.body_q)
+            body_q_source = pack_transforms(source_column("body_q"))
             body_q = np.tile(body_q_source, (copy_count, 1))
             if translations_only:
                 if np.any(offsets):
@@ -4660,7 +4679,7 @@ class ModelBuilder:
         # left bit-exact.
         attribute_specs.pop("body_qd")
         if counts["body"]:
-            body_qd = np.tile(pack_warp_values(builder.body_qd, wp.spatial_vectorf), (copy_count, 1))
+            body_qd = np.tile(pack_warp_values(source_column("body_qd"), wp.spatial_vectorf), (copy_count, 1))
             if np.any(rotated):
                 # Shaped (copy, body, linear/angular, 3); fancy indexing copies, so write back.
                 twists = body_qd.reshape((copy_count, -1, 2, 3))
@@ -4672,10 +4691,13 @@ class ModelBuilder:
             else:
                 self.body_qd.extend(wp.spatial_vector.from_buffer_copy(row) for row in body_qd)
 
+        has_label_prefix = any(label_prefixes)
         for attr, spec in attribute_specs.items():
             if spec.compaction_policy in {"world_start", "passthrough"}:
                 continue
-            source_values = getattr(builder, attr)
+            if attr in array_starts and spec.references is None:
+                continue
+            source_values = source_column(attr)
             if len(source_values) == 0:
                 continue
             destination = getattr(self, attr)
@@ -4696,20 +4718,34 @@ class ModelBuilder:
             if spec.compaction_policy == "color_groups":
                 kind = self._builder_frequency_key(spec.frequency)
                 source_groups = [np.asarray(group, dtype=np.int64) for group in source]
-                # Combine (size, chunk) plans per world and materialize once: same
-                # composition as sequential add_world() merges in O(total) instead
-                # of O(worlds^2). Destination chunks carry no offset (None).
-                plan = [(len(group), [(group, None)]) for group in destination]
-                for start in starts(kind).tolist():
-                    plan = combine_independent_coloring_plan(
-                        plan, [(len(group), [(group, start)]) for group in source_groups]
-                    )
+                color_starts = starts(kind)
+                plan = combine_independent_coloring_plan(
+                    [(len(group), [group]) for group in destination],
+                    [(len(group), [group + color_starts[0]]) for group in source_groups],
+                )
+                if copy_count > 1:
+                    # Shift all remaining copies of each source color together.
+                    copies = [
+                        (len(group), group + color_starts[1:].reshape((-1,) + (1,) * group.ndim))
+                        for group in source_groups
+                    ]
+                    copies.sort(key=operator.itemgetter(0), reverse=True)
+                    for copy_index in range(copy_count - 1):
+                        plan.sort(key=operator.itemgetter(0))
+                        # After the first merge, the plan has at least as many
+                        # groups as the source, so each new chunk is appended.
+                        for index, (source_size, rows) in enumerate(copies):
+                            size, chunks = plan[index]
+                            chunks.append(rows[copy_index])
+                            plan[index] = (size + source_size, chunks)
                 merged_groups = []
                 for _, chunks in plan:
-                    parts = [group if offset is None else group + offset for group, offset in chunks]
-                    merged_groups.append(parts[0] if len(parts) == 1 else np.concatenate(parts))
+                    merged_groups.append(chunks[0] if len(chunks) == 1 else np.concatenate(chunks))
                 setattr(self, attr, merged_groups)
             elif attr.endswith("_label"):
+                if not has_label_prefix:
+                    destination.extend(source * copy_count)
+                    continue
                 for label_prefix in label_prefixes:
                     if label_prefix:
                         rooted = label_prefix + "/"
@@ -15360,10 +15396,11 @@ class ModelBuilder:
             _validate_particle_topology("edge_indices", edge_indices[:, 2:])
 
         if joint_count > 0:
-            joint_arrays = [
-                ("joint_mimic_joint", self.joint_mimic_joint),
-                ("joint_mimic_coeffs", self.joint_mimic_coeffs),
-            ]
+            with self._raw_array_access():
+                joint_arrays = [
+                    ("joint_mimic_joint", self.joint_mimic_joint),
+                    ("joint_mimic_coeffs", self.joint_mimic_coeffs),
+                ]
             for name, arr in joint_arrays:
                 if len(arr) != joint_count:
                     raise ValueError(
@@ -18252,6 +18289,7 @@ _ARRAY_BACKED_ATTRIBUTE_DTYPES: dict[str, Any] = {
     "joint_target_q": wp.float32,
     "joint_target_qd": wp.float32,
     "joint_act": wp.float32,
+    "joint_mimic_joint": wp.int32,
     "joint_articulation": wp.int32,
     "joint_parent": wp.int32,
     "joint_child": wp.int32,
@@ -18324,6 +18362,19 @@ def _describe_array_backed_list(element: Any) -> _ArrayBackedListDescriptor:
     if isinstance(element, np.ndarray):
         return ("ndarray", None)
     return ("scalar", None)
+
+
+def _packed_array_backed_list(value: np.ndarray, descriptor: _ArrayBackedListDescriptor) -> np.ndarray:
+    """Read a replicated template as NumPy would read its public list."""
+    kind, detail = descriptor
+    if kind == "ctypes":
+        element = np.asarray(detail())
+        return value.astype(element.dtype, copy=False).reshape((len(value), *element.shape))
+    if kind == "ndarray" or value.dtype in (np.dtype(float), np.dtype(int), np.dtype(bool)):
+        return value
+    # For other dtypes, list materialization can promote scalars or infer a
+    # numeric dtype from object storage. Preserve that inference on nested copies.
+    return np.asarray(value.tolist())
 
 
 def _materialize_array_backed_list(value: np.ndarray, descriptor: _ArrayBackedListDescriptor) -> list[Any]:
