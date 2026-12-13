@@ -287,7 +287,8 @@ class VoxelHashGrid:
 
     def get_num_voxels(self) -> int:
         """Get the current number of occupied voxels."""
-        return int(self._hashtable.active_slots.numpy()[self.capacity])
+        # Only the trailing slot holds the count. Slice before the device-to-host copy.
+        return int(self.active_slots[self.capacity :].numpy()[0])
 
     def finalize(self) -> tuple[np.ndarray, np.ndarray, int]:
         """Finalize accumulation and return averaged points and normals.
@@ -863,8 +864,8 @@ class PointCloudExtractor:
             computed as 0.1% of the mesh bounding sphere radius. Smaller values give
             denser point clouds but require more memory.
         max_voxels: Maximum number of unique voxels (hash table capacity). If None (default),
-            automatically estimated based on voxel_size and mesh extent to keep hash table
-            load factor around 50%. Set explicitly if you know your requirements.
+            estimated from voxel size, mesh extent, and the number of rays. Set explicitly
+            if you know your requirements.
         device: Warp device to use for computation.
         seed: Random seed for reproducibility. Controls camera roll angles, camera
             processing order, and cavity candidate selection. Set to None for
@@ -877,7 +878,7 @@ class PointCloudExtractor:
 
     Note:
         Memory usage is dominated by the voxel hash grid, which scales with
-        ``max_voxels`` (~32 bytes per voxel slot), not with ``resolution^2 * num_views``.
+        the rounded grid capacity (44 bytes per slot).
         This makes high-resolution extraction practical even on memory-constrained systems.
 
     Example:
@@ -1020,9 +1021,11 @@ class PointCloudExtractor:
         if self.max_voxels is None:
             # In normalized space, radius=1, so surface voxels ≈ 4π / voxel_size²
             # Use 4x for hash table load factor (~25%)
-            # Cap at 16M to avoid excessive memory for small voxels
+            # Each ray hits at most one voxel. Both passes trace the same rays.
+            num_rays = self.num_views * int(self.resolution) ** 2 + int(self.cavity_cameras) * self.num_hemisphere_dirs
             estimated_surface_voxels = 4.0 * np.pi / (voxel_size**2)
-            max_voxels = min(1 << 26, max(1 << 20, int(estimated_surface_voxels * 4)))
+            estimated_hits = min(estimated_surface_voxels, num_rays)
+            max_voxels = min(1 << 26, max(1 << 20, int(estimated_hits * 4)))
         else:
             max_voxels = self.max_voxels
 
@@ -1203,9 +1206,9 @@ class PointCloudExtractor:
                 min_ray_dist = camera_offset * 2.0
 
                 # Get cavity candidate data from GPU
-                origins_np = cavity_origins.numpy()[:num_candidates]
-                directions_np = cavity_directions.numpy()[:num_candidates]
-                hit_dists_np = cavity_hit_distances.numpy()[:num_candidates]
+                origins_np = cavity_origins[:num_candidates].numpy()
+                directions_np = cavity_directions[:num_candidates].numpy()
+                hit_dists_np = cavity_hit_distances[:num_candidates].numpy()
 
                 # Sample cavity cameras with weighted random choice
                 # Weight by hit distance to favor deeper cavities
@@ -1281,7 +1284,7 @@ class PointCloudExtractor:
 
         # Finalize voxel grid to get averaged points and normals
         wp.synchronize()
-        final_num_voxels = voxel_grid.get_num_voxels()
+        points_np, normals_np, final_num_voxels = voxel_grid.finalize()
         final_load_factor = final_num_voxels / voxel_grid.capacity
         logger.info(
             "Voxel grid: %s voxels, %s load factor (%s/%s)",
@@ -1290,8 +1293,6 @@ class PointCloudExtractor:
             f"{final_num_voxels:,}",
             f"{voxel_grid.capacity:,}",
         )
-
-        points_np, normals_np, _num_points = voxel_grid.finalize()
 
         # Transform points back from normalized space to original space
         # normalized = (original - center) / radius

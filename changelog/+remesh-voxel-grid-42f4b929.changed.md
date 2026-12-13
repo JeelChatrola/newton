@@ -1,0 +1,1 @@
+Reduce point cloud extraction memory for small ray batches and transfer only the voxel count and active cavity candidates to the CPU. Explicit voxel capacities are unchanged. No migration is required.
