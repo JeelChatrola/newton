@@ -20,6 +20,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
+from functools import lru_cache
 from os import PathLike
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -35,10 +36,12 @@ from ..core.host_transform import (
     quat_multiply_rows,
     quat_rotate_rows,
     store_transform_rows,
+    transform_copy,
     transform_inverse,
     transform_inverse_rows,
     transform_multiply,
     transform_multiply_rows,
+    transform_point,
     warp_array_from_values,
 )
 from ..core.types import (
@@ -324,6 +327,13 @@ _ADD_MUSCLE_DEPRECATION_MSG = (
 _REPLICATE_WORLD_COUNT_DEPRECATION_MSG = (
     "ModelBuilder.replicate(world_count=...) is deprecated in Newton 1.8; use copy_count=... instead."
 )
+
+
+@lru_cache(maxsize=64)
+def _plane_rotation(normal: bytes) -> wp.quat:
+    """Rotate local +Z onto a plane normal. A transform copies the returned quaternion."""
+    return quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3.from_buffer_copy(normal), 0.0)
+
 
 # Plain constructors, not wp.transform_identity()/wp.quat_identity(): builtins
 # dispatch through overload resolution and would initialize the Warp runtime at import.
@@ -1698,7 +1708,7 @@ class ModelBuilder:
         ):
             target_q = _resolve_joint_target_alias(target_q, target_pos, "target_q", "target_pos")
             target_qd = _resolve_joint_target_alias(target_qd, target_vel, "target_qd", "target_vel")
-            self.axis = wp.normalize(axis_to_vec3(axis))
+            self.axis = axis.to_vec3() if isinstance(axis, Axis) else wp.normalize(axis_to_vec3(axis))
             """The 3D joint axis in the joint parent anchor frame."""
             self.limit_lower = limit_lower
             """The lower position limit of the joint axis. Defaults to -MAXVAL (unlimited)."""
@@ -7087,7 +7097,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
         if com is None:
             com = wp.vec3()
         else:
@@ -7456,11 +7466,11 @@ class ModelBuilder:
         if parent_xform is None:
             parent_xform = wp.transform()
         else:
-            parent_xform = wp.transform(*parent_xform)
+            parent_xform = transform_copy(parent_xform)
         if child_xform is None:
             child_xform = wp.transform()
         else:
-            child_xform = wp.transform(*child_xform)
+            child_xform = transform_copy(child_xform)
 
         # Validate that parent and child bodies belong to the current world
         if parent != -1:  # -1 means world/ground
@@ -10097,7 +10107,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
         if cfg is None:
             cfg = self.default_shape_cfg
         cfg.validate(shape_type=type)
@@ -10249,7 +10259,7 @@ class ModelBuilder:
 
         if shape_mass_props is not None:
             m, c, inertia = shape_mass_props
-            com_body = wp.transform_point(xform, c)
+            com_body = transform_point(xform, c)
             self._update_body_mass(body, m, inertia, com_body, xform.q)
 
         # Process custom attributes
@@ -10339,7 +10349,7 @@ class ModelBuilder:
             pos = -d_normalized * normal
             # compute rotation from local +Z axis to plane normal; eps=0 special-cases only an exactly
             # anti-parallel (-Z) normal, for which wp.quat_between_vectors returns the identity
-            rot = quat_between_vectors_robust(wp.vec3(0.0, 0.0, 1.0), wp.vec3(*normal), 0.0)
+            rot = _plane_rotation(bytes(wp.vec3(*normal)))
             xform = wp.transform(pos, rot)
         if cfg is None:
             cfg = self.default_shape_cfg
@@ -10610,7 +10620,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
 
         scale = wp.vec3(radius, half_height, 0.0)
         return self.add_shape(
@@ -10671,7 +10681,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
 
         scale = wp.vec3(radius, half_height, barrel_radius)
         return self.add_shape(
@@ -10729,7 +10739,7 @@ class ModelBuilder:
         if xform is None:
             xform = wp.transform()
         else:
-            xform = wp.transform(*xform)
+            xform = transform_copy(xform)
 
         scale = wp.vec3(radius, half_height, 0.0)
         return self.add_shape(
