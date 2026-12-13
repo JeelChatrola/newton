@@ -22,7 +22,7 @@ from ..geometry.types import Heightfield
 from ..geometry.utils import compute_aabb, compute_inertia_box, compute_inertia_box_mesh, remesh_convex_hull
 from ..sim import JointTargetMode, JointType, ModelBuilder
 from ..sim.enums import friction_mode_from_condim
-from ..sim.model import Model
+from ..sim.model import Model, _group_rows
 from ..solvers.mujoco import dcmotor
 from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET, compile_collision_masks
 from ..solvers.mujoco.constants import (
@@ -296,10 +296,12 @@ def _has_inconsistent_orientation(vertices: np.ndarray, faces: np.ndarray) -> bo
     faces = np.asarray(faces, dtype=np.int64).reshape(-1, 3)
     triangles = vertices[faces]
     areas = 0.5 * np.linalg.norm(np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0]), axis=1)
-    _, unique = np.unique(vertices, axis=0, return_inverse=True)
-    faces = unique.reshape(-1)[faces[areas > np.sqrt(_MJ_MINVAL)]]
-    edges = np.concatenate((faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]))
-    return len(np.unique(edges, axis=0)) < len(edges)
+    _, vertex_ids = _group_rows(*vertices.T)
+    faces = vertex_ids[faces[areas > np.sqrt(_MJ_MINVAL)]]
+    # Keep direction so the two opposite uses of a manifold edge stay distinct.
+    edges = Mesh._edge_keys(faces, faces[:, [1, 2, 0]], len(vertices)).ravel()
+    edges.sort()
+    return bool(np.any(edges[1:] == edges[:-1]))
 
 
 def _parse_mesh_ref_pose(mesh_attrib: dict[str, str], label: str) -> tuple[np.ndarray, np.ndarray]:

@@ -321,7 +321,7 @@ not show up in builder-state comparisons or survive past either builder's lifeti
 def _deduplicate_convex_collision_mesh(source: Mesh) -> Mesh:
     """Build a collision-only mesh containing each exact vertex position once."""
     vertices = source.vertices
-    _, first_indices, inverse = np.unique(vertices, axis=0, return_index=True, return_inverse=True)
+    first_indices, inverse = _group_rows(*vertices.T)
     if len(first_indices) == len(vertices):
         return source
 
@@ -347,7 +347,7 @@ def _deduplicate_convex_collision_mesh(source: Mesh) -> Mesh:
         collision_edges = vertex_remap[source._collision_edges]
         collision_edges = collision_edges[collision_edges[:, 0] != collision_edges[:, 1]]
         if len(collision_edges) > 0:
-            _, first_edges = np.unique(collision_edges, axis=0, return_index=True)
+            first_edges, _ = _group_rows(*collision_edges.T)
             collision_edges = collision_edges[np.sort(first_edges)]
         collision_mesh._collision_edges = collision_edges
 
