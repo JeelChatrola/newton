@@ -513,6 +513,15 @@ def _tetrahedra_separated(
 # Reuse Warp definitions by specialization so equivalent pipelines do not
 # repeat code generation. Launch buffers and counters belong to each pipeline.
 @lru_cache
+def _contact_writer_overload(kernel, writer_type):
+    # Only the writer is generic. Reuse Warp's concrete kernel to avoid
+    # inferring every array argument again for each collision call.
+    if writer_type is None or not kernel.is_generic:
+        return kernel
+    return wp.overload(kernel, {"writer_data": writer_type})
+
+
+@lru_cache
 def create_narrow_phase_primitive_kernel(
     writer_func: Any,
     speculative: bool = False,
@@ -3407,7 +3416,7 @@ class NarrowPhase:
                 )
             else:
                 wp.launch(
-                    kernel=self.narrow_phase_kernel,
+                    kernel=_contact_writer_overload(self.narrow_phase_kernel, getattr(writer_data, "_cls", None)),
                     dim=self.total_num_threads,
                     inputs=[
                         convex_pairs,
@@ -3701,7 +3710,7 @@ class NarrowPhase:
         # This handles sphere-sphere, sphere-capsule, capsule-capsule, plane-sphere, plane-capsule
         # and routes remaining pairs to gjk_candidate_pairs and mesh buffers
         wp.launch(
-            kernel=self.primitive_kernel,
+            kernel=_contact_writer_overload(self.primitive_kernel, getattr(contact_writer_data, "_cls", None)),
             dim=self.total_num_threads,
             inputs=[
                 candidate_pair,

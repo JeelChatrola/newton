@@ -414,6 +414,7 @@ class Contacts:
 
         self.requires_grad = requires_grad
 
+        self._writer_cache = None
         self.rigid_contact_max = rigid_contact_max
         self.soft_contact_max = soft_contact_max
         self._rigid_contact_body_pair_reduced = False
