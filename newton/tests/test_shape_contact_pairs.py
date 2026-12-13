@@ -146,6 +146,22 @@ class TestShapeContactPairs(unittest.TestCase):
         view.shape_world = wp.zeros(4, dtype=wp.int32, device="cpu")
         np.testing.assert_array_equal(_shape_contact_pair_counts(view), [6, 0])
 
+    def test_uniform_collision_group_counts(self):
+        """Keep local/global filters and inactive shapes out of the per-world counts."""
+        worlds = np.array([-1, 0, 0, 1, 2, 2, -1, -1], dtype=np.int32)
+        bodies = np.array([-1, 0, 1, 2, 3, 4, 5, 6], dtype=np.int32)
+        groups = np.array([7, 7, 7, 7, 7, 0, 7, -9], dtype=np.int32)
+        flags = np.full(len(worlds), int(newton.ShapeFlags.COLLIDE_SHAPES))
+        flags[-1] = int(newton.ShapeFlags.VISIBLE)
+        filters = np.array([[0, 1], [0, 6], [2, 3], [4, 5], [6, 7]], dtype=np.int32)
+        packed = _pack_shape_pair_codes(filters[:, 0], filters[:, 1])
+        data = _ShapeContactPairs(bodies, worlds, groups, flags, packed, 4)
+        pairs = _reference_pairs(bodies, worlds, groups, flags, filters)
+        for mask in (np.ones(len(worlds), dtype=bool), worlds != 0, worlds == -1, worlds >= 0):
+            selected = pairs[mask[pairs].all(axis=1)]
+            expected = np.bincount(np.max(worlds[selected], axis=1) + 1, minlength=5)
+            np.testing.assert_array_equal(data.count_pairs(mask), expected)
+
     def test_randomized_topology(self):
         """Match an exhaustive oracle across groups, bodies, worlds, masks and filters."""
         rng = np.random.default_rng(4394)
