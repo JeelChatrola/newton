@@ -1178,6 +1178,9 @@ class SolverBase:
                 device=model.device,
             )
 
+    def _particle_launch(self, model: Model, state_in: State):
+        return wp.launch
+
     def integrate_particles(
         self,
         model: Model,
@@ -1208,7 +1211,8 @@ class SolverBase:
         """
         if model.particle_count:
             target_q = None if control is None else control.particle_target_q
-            wp.launch(
+            launch = self._particle_launch(model, state_in)
+            launch(
                 kernel=integrate_particles,
                 dim=model.particle_count,
                 inputs=[
