@@ -421,6 +421,7 @@ def _position_rhs(family: str, *, phi, baumgarte, friction_anchor_beta, dt, devi
                 zeros3(),
                 0,
                 wp.array([-1], dtype=wp.int32, device=device),
+                wp.empty(0, dtype=wp.quat, device=device),
                 wp.array([0], dtype=wp.int32, device=device),
                 wp.zeros((1,), dtype=wp.float32, device=device),
                 wp.full((1, 3), wp.inf, dtype=wp.float32, device=device),
