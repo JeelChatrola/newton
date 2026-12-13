@@ -177,13 +177,20 @@ def test_rebuildable_sparse_rejects_inconsistent_hierarchy_capacity(test, device
 
 def test_rebuildable_sparse_grid_excludes_inactive_particles(test, device):
     """Exclude inactive particles from bounded and exact sparse-grid construction."""
-    model = _make_particle_model(device, [(0.01, 0.01, 0.01), (1000.01, 1000.01, 1000.01)], (1,))
+    # Three leaves occupy two lower nodes in one upper node. The masked point would add both.
+    positions = [(0.01, 0.01, 0.01), (0.81, 0.01, 0.01), (12.81, 0.01, 0.01), (1000.01, 1000.01, 1000.01)]
+    model = _make_particle_model(device, positions, (3,))
 
-    for capacity in (2, -1):
+    for capacity in (64, -1):
         with test.subTest(capacity=capacity):
             solver = _make_sparse_solver(model, max_active_cell_count=capacity)
             test.assertEqual(solver._sparse_rebuildable, capacity > 0)
-            test.assertEqual(solver._scratchpad.grid.cell_grid.get_active_stats().voxel_count, 1)
+            grid = solver._scratchpad.grid.cell_grid
+            test.assertEqual(grid.get_active_stats().voxel_count, 3)
+            if capacity > 0:
+                info = grid.get_rebuild_info()
+                test.assertEqual(info.max_lower_node_count, 32)
+                test.assertEqual(info.max_upper_node_count, 16)
             solver.check_sparse_grid_rebuild_status()
 
     model.particle_flags.zero_()

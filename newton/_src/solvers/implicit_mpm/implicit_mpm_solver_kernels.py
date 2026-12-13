@@ -1205,13 +1205,13 @@ def _rebuild_capacity(
             voxel_size=voxel_size,
             point_mask=point_mask,
         )
-        ijk = initial.get_voxels().numpy()
+        stats = initial.get_active_stats()
     else:
         if environment_count is None:
             raise ValueError("environment_count is required with point_environment")
         # The exact Nanogrid used for this estimate requires at least one active cell.
         if particle_q.shape[0] == 0 or (point_mask is not None and not np.any(point_mask.numpy())):
-            ijk = np.empty((0, 3), dtype=np.int32)
+            stats = None
         else:
             initial = fem.Nanogrid.from_environment_voxels(
                 particle_q,
@@ -1223,16 +1223,14 @@ def _rebuild_capacity(
                 temporary_store=temporary_store,
                 device=particle_q.device,
             )
-            ijk = initial.cell_grid.get_voxels().numpy()
+            stats = initial.cell_grid.get_active_stats()
 
-    if ijk.shape[0] == 0:
+    if stats is None or stats.voxel_count == 0:
         automatic_lower = min(max_active_voxels, 8)
         automatic_upper = min(max_active_voxels, 4)
     else:
-        lower = np.unique(np.floor_divide(ijk, 8 * 16), axis=0).shape[0]
-        upper = np.unique(np.floor_divide(ijk, 8 * 16 * 32), axis=0).shape[0]
-        automatic_lower = min(max_active_voxels, max(8, math.ceil(lower * ratio)))
-        automatic_upper = min(max_active_voxels, max(4, math.ceil(upper * ratio)))
+        automatic_lower = min(max_active_voxels, max(8, math.ceil(stats.lower_node_count * ratio)))
+        automatic_upper = min(max_active_voxels, max(4, math.ceil(stats.upper_node_count * ratio)))
 
     leaf_capacity = max_active_voxels if max_leaf_node_count == -1 else max_leaf_node_count
     lower_capacity = min(automatic_lower, leaf_capacity) if max_lower_node_count == -1 else max_lower_node_count
