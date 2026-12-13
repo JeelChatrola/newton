@@ -2198,6 +2198,7 @@ def _run_solver_loop(
     environment_status: wp.array[int] | None = None,
     acceleration: _NesterovAcceleration | None = None,
     compliance_flag: wp.array[wp.int32] | None = None,
+    require_graph_handle: bool = True,
 ):
     """Run the nonlinear iterations.
 
@@ -2289,7 +2290,17 @@ def _run_solver_loop(
             wp.capture_while(condition, do_iteration_with_condition)
 
         device = rheology_solver.device
-        if device.is_capturing:
+        # The counter starts at one. A single batch necessarily exceeds this
+        # budget, including when no environment met its convergence tolerance.
+        if (
+            not require_graph_handle
+            and 0 <= max_iterations <= solve_granularity
+            and not device.is_capturing
+            and device.runtime.tape is None
+            and not verbose
+        ):
+            do_iteration_with_condition()
+        elif device.is_capturing:
             with _ScopedDisableGC():
                 if compliance_flag is None:
                     wp.capture_while(condition, do_iteration_with_condition)
@@ -2378,6 +2389,8 @@ def solve_rheology(
     use_graph: bool = True,
     verbose: bool | None = None,
     acceleration: str = "nesterov",
+    *,
+    require_graph_handle: bool = True,
 ):
     """Solve coupled plasticity and collider contact to compute grid velocities.
 
@@ -2445,10 +2458,11 @@ def solve_rheology(
             between iterations and restarts the momentum when the residual
             grows, separately in each environment. ``"none"`` runs the plain
             iterations.
+        require_graph_handle: Retain the captured graph handle for a single-batch solve.
 
     Returns:
         A captured execution graph handle when ``use_graph`` is True and the
-        device supports it; otherwise ``None``.
+        device supports it. Returns ``None`` for a direct solve or when recording into an enclosing graph.
     """
 
     verbose = verbose if verbose is not None else wp.config.log_level <= wp.LOG_DEBUG
@@ -2606,6 +2620,7 @@ def solve_rheology(
         environment_status=environment_status,
         acceleration=nesterov,
         compliance_flag=compliance_flag,
+        require_graph_handle=require_graph_handle,
     )
     if nesterov is not None:
         nesterov.release()
