@@ -532,6 +532,22 @@ class TestImportUrdfBasic(unittest.TestCase):
             (mesh,) = load_meshes_from_file(str(mesh_path), maxhullvert=64)
         np.testing.assert_allclose(mesh.color, (0.2, 0.4, 0.6), atol=1e-3)
 
+    def test_color_groups_preserve_face_order(self):
+        """Order meshes by RGB and retain source face order within each remapped mesh."""
+        vertices = np.array([[0, 0, 0], [0, 0, 1], [1, 0, 0], [0, 1, 0], [1, 1, 0]])
+        source = SimpleNamespace(
+            vertices=vertices,
+            faces=[[4, 3, 2], [0, 1, 2], [3, 0, 2]],
+            vertex_normals=np.tile([0, 0, 1], (5, 1)),
+            visual=SimpleNamespace(face_colors=[[255, 0, 0], [0, 0, 255], [255, 0, 0]]),
+        )
+        with patch("newton._src.utils.mesh._load_trimesh", return_value=source):
+            blue, red = load_meshes_from_file("colored.ply", maxhullvert=0, compute_inertia=False)
+        np.testing.assert_array_equal(blue.color, [0, 0, 1])
+        np.testing.assert_array_equal(red.color, [1, 0, 0])
+        np.testing.assert_array_equal(red.vertices, vertices[[0, 2, 3, 4]])
+        np.testing.assert_array_equal(red.indices, [3, 2, 1, 2, 0, 1])
+
     @requires("trimesh", "collada")
     def test_empty_mesh_reports_filename(self):
         """Reject empty geometry before processing colors or material overrides."""

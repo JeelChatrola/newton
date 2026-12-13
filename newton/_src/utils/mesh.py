@@ -939,6 +939,34 @@ def build_vertex_adjacency_with_warp(
     return values.numpy().copy(), offsets_np
 
 
+def _uv_sphere_grid(
+    num_latitudes: int, num_longitudes: int, reverse_winding: bool, compute_uvs: bool
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Build unit directions, triangles and optional UVs with both vertices at the seam."""
+    theta = np.array([i * np.pi / num_latitudes for i in range(num_latitudes + 1)])[:, None]
+    phi = np.array([j * 2 * np.pi / num_longitudes for j in range(num_longitudes + 1)])
+    height, width = len(theta), len(phi)
+    directions = np.empty((height, width, 3), dtype=np.float64)
+    sin_theta = np.sin(theta)
+    directions[..., 0] = np.cos(phi) * sin_theta
+    directions[..., 1] = np.cos(theta)
+    directions[..., 2] = np.sin(phi) * sin_theta
+
+    uvs = None
+    if compute_uvs:
+        uvs = np.empty((height, width, 2), dtype=np.float32)
+        uvs[..., 0] = np.arange(width) / num_longitudes
+        uvs[..., 1] = np.arange(height)[:, None] / num_latitudes
+        uvs = uvs.reshape(-1, 2)
+
+    grid = np.arange(height * width, dtype=np.uint32).reshape(height, width)
+    offsets = np.array([[0, 1, width], [width, 1, width + 1]], dtype=np.uint32)
+    if reverse_winding:
+        offsets = offsets[:, [0, 2, 1]]
+    indices = grid[:-1, :-1, None] + offsets.ravel()
+    return directions.reshape(-1, 3), indices.ravel(), uvs
+
+
 def create_mesh_sphere(
     radius: float = 1.0,
     *,
@@ -949,47 +977,9 @@ def create_mesh_sphere(
     compute_uvs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Create sphere geometry data with optional normals and UVs."""
-    positions = []
-    normals = [] if compute_normals else None
-    uvs = [] if compute_uvs else None
-    indices = []
-
-    for i in range(num_latitudes + 1):
-        theta = i * np.pi / num_latitudes
-        sin_theta = np.sin(theta)
-        cos_theta = np.cos(theta)
-
-        for j in range(num_longitudes + 1):
-            phi = j * 2 * np.pi / num_longitudes
-            sin_phi = np.sin(phi)
-            cos_phi = np.cos(phi)
-
-            x = cos_phi * sin_theta
-            y = cos_theta
-            z = sin_phi * sin_theta
-            positions.append([x * radius, y * radius, z * radius])
-            if compute_normals:
-                normals.append([x, y, z])
-            if compute_uvs:
-                u = float(j) / num_longitudes
-                v = float(i) / num_latitudes
-                uvs.append([u, v])
-
-    for i in range(num_latitudes):
-        for j in range(num_longitudes):
-            first = i * (num_longitudes + 1) + j
-            second = first + num_longitudes + 1
-            if reverse_winding:
-                indices.extend([first, second, first + 1, second, second + 1, first + 1])
-            else:
-                indices.extend([first, first + 1, second, second, first + 1, second + 1])
-
-    return (
-        np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
-        None if normals is None else np.asarray(normals, dtype=np.float32),
-        None if uvs is None else np.asarray(uvs, dtype=np.float32),
-    )
+    directions, indices, uvs = _uv_sphere_grid(num_latitudes, num_longitudes, reverse_winding, compute_uvs)
+    normals = directions.astype(np.float32) if compute_normals else None
+    return (directions * radius).astype(np.float32), indices, normals, uvs
 
 
 def create_mesh_ellipsoid(
@@ -1004,58 +994,15 @@ def create_mesh_ellipsoid(
     compute_uvs: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Create ellipsoid geometry data with optional normals and UVs."""
-    positions = []
-    normals = [] if compute_normals else None
-    uvs = [] if compute_uvs else None
-    indices = []
-
-    for i in range(num_latitudes + 1):
-        theta = i * np.pi / num_latitudes
-        sin_theta = np.sin(theta)
-        cos_theta = np.cos(theta)
-        for j in range(num_longitudes + 1):
-            phi = j * 2 * np.pi / num_longitudes
-            sin_phi = np.sin(phi)
-            cos_phi = np.cos(phi)
-
-            ux = cos_phi * sin_theta
-            uy = cos_theta
-            uz = sin_phi * sin_theta
-            px = ux * rx
-            py = uy * ry
-            pz = uz * rz
-            positions.append([px, py, pz])
-
-            if compute_normals:
-                nx = ux / rx
-                ny = uy / ry
-                nz = uz / rz
-                n_len = np.sqrt(nx * nx + ny * ny + nz * nz)
-                if n_len > 1e-10:
-                    nx /= n_len
-                    ny /= n_len
-                    nz /= n_len
-                normals.append([nx, ny, nz])
-            if compute_uvs:
-                u = float(j) / num_longitudes
-                v = float(i) / num_latitudes
-                uvs.append([u, v])
-
-    for i in range(num_latitudes):
-        for j in range(num_longitudes):
-            first = i * (num_longitudes + 1) + j
-            second = first + num_longitudes + 1
-            if reverse_winding:
-                indices.extend([first, second, first + 1, second, second + 1, first + 1])
-            else:
-                indices.extend([first, first + 1, second, second, first + 1, second + 1])
-
-    return (
-        np.asarray(positions, dtype=np.float32),
-        np.asarray(indices, dtype=np.uint32),
-        None if normals is None else np.asarray(normals, dtype=np.float32),
-        None if uvs is None else np.asarray(uvs, dtype=np.float32),
-    )
+    directions, indices, uvs = _uv_sphere_grid(num_latitudes, num_longitudes, reverse_winding, compute_uvs)
+    radii = np.array([rx, ry, rz], dtype=np.float64)
+    normals = None
+    if compute_normals:
+        normals = directions / radii
+        lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+        np.divide(normals, lengths, out=normals, where=lengths > 1e-10)
+        normals = normals.astype(np.float32)
+    return (directions * radii).astype(np.float32), indices, normals, uvs
 
 
 def _normalize_color(color) -> tuple[float, float, float] | None:
@@ -1405,9 +1352,8 @@ def load_meshes_from_file(
             mesh_uvs=None,
             mesh_texture=None,
         ):
-            used = np.unique(face_indices.flatten())
-            remap = {int(old): i for i, old in enumerate(used)}
-            remapped_faces = np.vectorize(remap.get)(face_indices).astype(np.int32)
+            used, inverse = np.unique(face_indices.ravel(), return_inverse=True)
+            remapped_faces = inverse.reshape(face_indices.shape).astype(np.int32, copy=False)
 
             sub_vertices = mesh_vertices[used]
             sub_normals = mesh_normals[used] if mesh_normals is not None else None
@@ -1425,7 +1371,7 @@ def load_meshes_from_file(
             meshes.append(
                 Mesh(
                     sub_vertices,
-                    remapped_faces.flatten(),
+                    remapped_faces.ravel(),
                     normals=sub_normals,
                     uvs=sub_uvs,
                     compute_inertia=compute_inertia,
@@ -1496,44 +1442,35 @@ def load_meshes_from_file(
                 )
             continue
 
-        # Handle per-face color visuals (common for DAE via ColorVisuals)
+        # Prefer per-face colors, falling back to the mean of each face's vertex colors.
+        face_rgb = None
         face_colors = getattr(tri_mesh.visual, "face_colors", None) if hasattr(tri_mesh, "visual") else None
         if face_colors is not None:
             face_colors = np.array(face_colors, dtype=np.float32)
             if face_colors.shape[0] == faces.shape[0]:
-                # Normalize to 0..1 rgb
                 if np.max(face_colors) > 1.0:
                     face_colors = face_colors / 255.0
-                rgb = face_colors[:, :3]
-                # quantize to avoid tiny float differences
-                rgb = np.round(rgb, 4)
-                unique_colors, inverse = np.unique(rgb, axis=0, return_inverse=True)
-                for color_idx, mat_color in enumerate(unique_colors):
-                    mat_faces = faces[inverse == color_idx]
-                    add_mesh_from_faces(
-                        mat_faces,
-                        mat_color=(float(mat_color[0]), float(mat_color[1]), float(mat_color[2])),
-                        mesh_vertices=vertices,
-                        mesh_normals=normals,
-                        mesh_uvs=uvs,
-                        mesh_texture=texture,
-                    )
-                continue
+                face_rgb = face_colors[:, :3]
 
-        # Handle per-vertex colors by computing face colors
-        vertex_colors = getattr(tri_mesh.visual, "vertex_colors", None) if hasattr(tri_mesh, "visual") else None
-        if vertex_colors is not None:
-            vertex_colors = np.array(vertex_colors, dtype=np.float32)
-            if np.max(vertex_colors) > 1.0:
-                vertex_colors = vertex_colors / 255.0
-            rgb = vertex_colors[:, :3]
-            face_rgb = rgb[faces].mean(axis=1)
+        if face_rgb is None:
+            vertex_colors = getattr(tri_mesh.visual, "vertex_colors", None) if hasattr(tri_mesh, "visual") else None
+            if vertex_colors is not None:
+                vertex_colors = np.array(vertex_colors, dtype=np.float32)
+                if np.max(vertex_colors) > 1.0:
+                    vertex_colors = vertex_colors / 255.0
+                face_rgb = vertex_colors[:, :3][faces].mean(axis=1)
+
+        if face_rgb is not None:
+            # Sort once by quantized RGB, preserving face order within each color.
             face_rgb = np.round(face_rgb, 4)
-            unique_colors, inverse = np.unique(face_rgb, axis=0, return_inverse=True)
-            for color_idx, mat_color in enumerate(unique_colors):
-                mat_faces = faces[inverse == color_idx]
+            red, green, blue = face_rgb.T
+            order = np.lexsort((blue, green, red))
+            sorted_rgb = face_rgb[order]
+            changes = np.flatnonzero(np.any(sorted_rgb[1:] != sorted_rgb[:-1], axis=1)) + 1
+            for group in np.split(order, changes):
+                mat_color = face_rgb[group[0]]
                 add_mesh_from_faces(
-                    mat_faces,
+                    faces[group],
                     mat_color=(float(mat_color[0]), float(mat_color[1]), float(mat_color[2])),
                     mesh_vertices=vertices,
                     mesh_normals=normals,
