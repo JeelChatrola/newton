@@ -13494,25 +13494,12 @@ class ModelBuilder:
                 triangle.
         """
 
-        def grid_index(x, y, dim_x):
-            return y * dim_x + x
-
-        indices, vertices = [], []
-        for y in range(0, dim_y + 1):
-            for x in range(0, dim_x + 1):
-                local_pos = wp.vec3(x * cell_x, y * cell_y, 0.0)
-                vertices.append(local_pos)
-                if x > 0 and y > 0:
-                    v0 = grid_index(x - 1, y - 1, dim_x + 1)
-                    v1 = grid_index(x, y - 1, dim_x + 1)
-                    v2 = grid_index(x, y, dim_x + 1)
-                    v3 = grid_index(x - 1, y, dim_x + 1)
-                    if reverse_winding:
-                        indices.extend([v0, v1, v2])
-                        indices.extend([v0, v2, v3])
-                    else:
-                        indices.extend([v0, v1, v3])
-                        indices.extend([v1, v2, v3])
+        vertices = [wp.vec3(x * cell_x, y * cell_y, 0.0) for y in range(dim_y + 1) for x in range(dim_x + 1)]
+        row_width = dim_x + 1
+        v0 = np.arange(dim_y)[:, None] * row_width + np.arange(dim_x)
+        v1, v2, v3 = v0 + 1, v0 + row_width + 1, v0 + row_width
+        corners = (v0, v1, v2, v0, v2, v3) if reverse_winding else (v0, v1, v3, v1, v2, v3)
+        indices = np.stack(corners, axis=-1).ravel().tolist()
 
         start_vertex = len(self.particle_q)
 
@@ -13692,12 +13679,11 @@ class ModelBuilder:
             opacity=opacity,
             custom_attributes=custom_attributes_triangles,
         )
-        for t in range(num_tris):
-            area = areas[t]
-
-            self.particle_mass[inds[t, 0]] += density * area / 3.0
-            self.particle_mass[inds[t, 1]] += density * area / 3.0
-            self.particle_mass[inds[t, 2]] += density * area / 3.0
+        for i, j, k, area in zip(*inds.T, areas, strict=True):
+            vertex_mass = density * area / 3.0
+            self.particle_mass[i] += vertex_mass
+            self.particle_mass[j] += vertex_mass
+            self.particle_mass[k] += vertex_mass
 
         end_tri = len(self.tri_indices)
 
@@ -13708,9 +13694,8 @@ class ModelBuilder:
             edge_kd=edge_kd,
             custom_attributes=custom_attributes_edges,
         )
-        edge_indices = np.asarray(self.edge_indices[edge_range.start : edge_range.stop], dtype=np.int32)
-
         if add_springs:
+            edge_indices = np.asarray(self.edge_indices[edge_range.start : edge_range.stop], dtype=np.int32)
             spring_indices = set()
             for i, j, k, l in edge_indices:
                 spring_indices.add((min(k, l), max(k, l)))
@@ -13969,13 +13954,40 @@ class ModelBuilder:
             else:
                 del faces[key]
 
+        tets = []
+
         def add_tet(i: int, j: int, k: int, l: int):
-            self.add_tetrahedron(i, j, k, l, k_mu=k_mu, k_lambda=k_lambda, k_damp=k_damp)
+            tets.append((i, j, k, l))
 
             add_face(i, k, j)
             add_face(j, k, l)
             add_face(i, j, l)
             add_face(i, l, k)
+
+        batch_tets = (
+            getattr(self.add_particle, "__func__", None) is ModelBuilder.add_particle
+            and getattr(self.add_tetrahedron, "__func__", None) is ModelBuilder.add_tetrahedron
+        )
+        points = np.asarray(self.particle_q[start_vertex:]) if batch_tets else None
+
+        def flush_tets():
+            # Batch one layer at a time to bound temporary rest-matrix storage.
+            if tets and batch_tets:
+                i, j, k, l = (np.asarray(tets) - start_vertex).T
+                origins = points[i]
+                matrices, volumes = _tet_rest_geometry(points[j] - origins, points[k] - origins, points[l] - origins)
+                if np.all(np.isfinite(volumes) & (volumes > 0.0)):
+                    self.tet_poses.extend(np.linalg.inv(matrices).tolist())
+                    self.tet_indices.extend(tets)
+                    self.tet_activations.extend([0.0] * len(tets))
+                    self.tet_materials.extend([(k_mu, k_lambda, k_damp)] * len(tets))
+                    tets.clear()
+                    return
+
+            # Preserve per-element diagnostics and custom element construction.
+            for tet in tets:
+                self.add_tetrahedron(*tet, k_mu=k_mu, k_lambda=k_lambda, k_damp=k_damp)
+            tets.clear()
 
         def grid_index(x, y, z):
             return (dim_x + 1) * (dim_y + 1) * z + (dim_x + 1) * y + x
@@ -14006,10 +14018,31 @@ class ModelBuilder:
                         add_tet(v6, v5, v2, v7)
                         add_tet(v5, v2, v7, v0)
 
+            flush_tets()
+
         # add surface triangles
         start_tri = len(self.tri_indices)
         surface_colors = _broadcast_triangle_colors(color, len(faces), self._DEFAULT_TRI_COLOR)
         surface_opacities = _broadcast_triangle_opacities(opacity, len(faces))
+        material = (tri_ke, tri_ka, tri_kd, tri_drag, tri_lift)
+        if (
+            faces
+            and points is not None
+            and getattr(self.add_triangle, "__func__", None) is ModelBuilder.add_triangle
+            and None not in material
+        ):
+            i, j, k = (np.asarray(list(faces.values())) - start_vertex).T
+            p = points[i]
+            matrices, areas = _triangle_rest_geometry(points[j] - p, points[k] - p)
+            if np.all(np.isfinite(areas) & (areas > 0.0)):
+                self.tri_poses.extend(np.linalg.inv(matrices).tolist())
+                self.tri_indices.extend(faces.values())
+                self.tri_areas.extend(areas)
+                self.tri_activations.extend([0.0] * len(faces))
+                self.tri_materials.extend([material] * len(faces))
+                self.tri_color.extend(map(tuple, surface_colors.tolist()))
+                self.tri_opacity.extend(surface_opacities.tolist())
+                faces.clear()
         for face_index, v in enumerate(faces.values()):
             self.add_triangle(
                 v[0],
