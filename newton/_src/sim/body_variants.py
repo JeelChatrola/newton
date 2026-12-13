@@ -339,6 +339,28 @@ class _VariantShapeRows:
         """
         device = m.device
         shape_count = m.shape_count
+        if not self.variant_sets:
+            # Keep the same shape-stable tables without staging empty or uniform data on the host.
+            m._body_variant_set = np.full(builder.body_count, -1, dtype=np.int32)
+            m._body_variant_count = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+            m._body_variant_first = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+            m._body_variant_rows = wp.zeros(builder.body_count, dtype=wp.vec2i, device=device)
+            m._body_variant_inertia_start = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+            if m.shape_material_id is not None:
+                m._body_variant_material_start = wp.zeros(builder.body_count, dtype=wp.int32, device=device)
+                m._variant_material_ids = wp.empty(0, dtype=wp.int32, device=device)
+            m._variant_mass = wp.empty(0, dtype=wp.float32, device=device)
+            m._variant_com = wp.empty(0, dtype=wp.vec3, device=device)
+            m._variant_inertia = wp.empty(0, dtype=wp.mat33, device=device)
+            m._variant_row_shape_start = wp.zeros(1, dtype=wp.int32, device=device)
+            m._variant_row_shape = wp.empty(0, dtype=wp.int32, device=device)
+            m._variant_row_shapes = wp.empty(0, dtype=wp.int32, device=device)
+            m._variant_row_flags = wp.empty(0, dtype=wp.int32, device=device)
+            m._shape_variant_row = wp.zeros(shape_count, dtype=wp.bool, device=device)
+            m._shape_variant_shape = wp.full(shape_count, -1, dtype=wp.int32, device=device)
+            m.body_variant = wp.full(builder.body_count, -1, dtype=wp.int32, device=device)
+            return
+
         rows = self._rows
         variant_sets = list(self.variant_sets.values())
         set_index = {id(variant_set): k for k, variant_set in enumerate(variant_sets)}
@@ -472,7 +494,11 @@ class _VariantShapeRows:
         m._variant_row_shapes = wp.array(row_shapes, dtype=wp.int32, device=device)
         # The builder flags of a row, the union written by add_body_variants, before the initial
         # selection overwrites them.
-        m._variant_row_flags = wp.array(m.shape_flags.numpy()[row_shapes], dtype=wp.int32, device=device)
+        m._variant_row_flags = (
+            wp.array(m.shape_flags.numpy()[row_shapes], dtype=wp.int32, device=device)
+            if row_shapes.size
+            else wp.empty(0, dtype=wp.int32, device=device)
+        )
         m._shape_variant_row = wp.array(shape_variant_row, dtype=wp.bool, device=device)
         m._shape_variant_shape = wp.full(shape_count, -1, dtype=wp.int32, device=device)
         m.body_variant = wp.full(builder.body_count, -1, dtype=wp.int32, device=device)
