@@ -68,6 +68,15 @@ def _normalize_texture_input(texture: str | os.PathLike[str] | np.ndarray | None
     return np.ascontiguousarray(np.asarray(texture))
 
 
+def _group_quantized_vertices(rounded: np.ndarray) -> tuple[int, np.ndarray]:
+    """Return the group count and per-vertex IDs for rounded positions."""
+    keys = np.ascontiguousarray(rounded, dtype=np.int64)
+    # Each row is a fixed-width integer tuple. Only equality matters here.
+    row = np.dtype((np.void, keys.dtype.itemsize * keys.shape[1]))
+    unique, inverse = np.unique(keys.view(row).ravel(), return_inverse=True)
+    return len(unique), inverse
+
+
 class GeoType(enum.IntEnum):
     """
     Enumeration of geometric shape types supported in Newton.
@@ -1245,11 +1254,7 @@ class Mesh:
         together. Vertex positions are quantized to the nearest 1e-7 m bucket
         before hashing, so vertices closer than 100 nm collapse to one id."""
         if self._canonical_ids is None:
-            q = np.round(self._vertices * 1e7).astype(np.int64)
-            q_contig = np.ascontiguousarray(q)
-            void_verts = q_contig.view(np.dtype((np.void, q_contig.dtype.itemsize * q_contig.shape[1])))
-            _, canonical = np.unique(void_verts, return_inverse=True)
-            self._canonical_ids = canonical.ravel()
+            _, self._canonical_ids = _group_quantized_vertices(np.round(self._vertices * 1e7))
         return self._canonical_ids
 
     @staticmethod

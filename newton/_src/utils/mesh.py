@@ -12,7 +12,7 @@ import numpy as np
 import warp as wp
 
 from ..exceptions import NewtonWarning
-from ..geometry.types import Mesh
+from ..geometry.types import Mesh, _group_quantized_vertices
 from ..geometry.utils import _load_trimesh
 
 
@@ -183,9 +183,8 @@ def smooth_vertex_normals_by_position(
     normals = compute_vertex_normals(mesh_vertices, mesh_faces)
     if len(mesh_vertices) == 0:
         return normals
-    keys = np.round(mesh_vertices / eps).astype(np.int64)
-    unique_keys, inverse = np.unique(keys, axis=0, return_inverse=True)
-    accum = np.zeros((len(unique_keys), 3), dtype=np.float32)
+    count, inverse = _group_quantized_vertices(np.round(mesh_vertices / eps))
+    accum = np.zeros((count, 3), dtype=np.float32)
     np.add.at(accum, inverse, normals)
     lengths = np.linalg.norm(accum, axis=1, keepdims=True)
     lengths = np.maximum(lengths, 1.0e-8)
