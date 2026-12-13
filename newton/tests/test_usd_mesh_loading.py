@@ -231,6 +231,28 @@ class TestUsdMeshHelpers(unittest.TestCase):
                 np.testing.assert_array_equal(mapped.vertices, mesh.vertices)
                 np.testing.assert_array_equal(point_indices[mapped.indices], [0, 1, 2, 0, 3, 1])
 
+    def test_mixed_faces_weighted_shading(self):
+        """Accumulate authored corner normals on triangles and quads in input order."""
+        from pxr import Usd, UsdGeom
+
+        stage = Usd.Stage.CreateInMemory()
+        source = UsdGeom.Mesh.Define(stage, "/Mixed")
+        source.CreatePointsAttr([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1)])
+        # The origin has a 45-degree corner in the triangle, a 90-degree corner
+        # in the quad, and two zero-weight corners in the degenerate triangle.
+        source.CreateFaceVertexCountsAttr([3, 4, 3])
+        source.CreateFaceVertexIndicesAttr([0, 1, 2, 0, 1, 2, 3, 0, 0, 4])
+        source.SetNormalsInterpolation(UsdGeom.Tokens.faceVarying)
+        normals = source.CreateNormalsAttr([(0, 0, 1)] * 3 + [(0, 1, 0)] * 4 + [(1, 0, 0)] * 3)
+        options = {"load_normals": True, "compute_inertia": False, "face_varying_normal_conversion": "angle_weighted"}
+        mesh = newton.usd.get_mesh(source.GetPrim(), **options)
+        np.testing.assert_allclose(mesh.normals[0], np.array([0, 2, 1]) / math.sqrt(5), atol=1e-6)
+        np.testing.assert_array_equal(mesh.normals[4], [0, 0, 0])
+
+        normals.Set([(0, 1, 0)] * 3 + [(0, 0, 1)] * 4 + [(1, 0, 0)] * 3)
+        updated = newton.usd.get_mesh(source.GetPrim(), **options)
+        np.testing.assert_allclose(updated.normals[0], np.array([0, 1, 2]) / math.sqrt(5), atol=1e-6)
+
     def test_sensor_renders_resolved_shading(self):
         """Render sharp and smooth imported normals through the camera sensor."""
         from pxr import Usd
@@ -437,6 +459,61 @@ class TestUsdMeshHelpers(unittest.TestCase):
         mesh, uv_indices = newton.usd.get_mesh(source.GetPrim(), return_uv_indices=True, compute_inertia=False)
         self.assertIsNone(uv_indices)
         np.testing.assert_array_equal(mesh.indices, [2, 1, 0, 3, 2, 0])
+
+    def test_repeated_facevarying_normals_follow_source_ids(self):
+        """Repeated corner attributes retain first-corner order, independent storage, and true seams."""
+        from pxr import Sdf, Usd, UsdGeom, Vt
+
+        from newton._src.usd import _mesh_loading  # noqa: PLC0415
+
+        stage = Usd.Stage.CreateInMemory()
+        source = UsdGeom.Mesh.Define(stage, "/Mesh")
+        source.CreatePointsAttr([(0, 0, 0), (2, 2, 2), (1, 0, 0), (0, 0, 0), (0, 1, 0)])
+        corners = np.array([3, 2, 4, 4, 0, 2], dtype=np.int32)
+        source.CreateFaceVertexCountsAttr([3, 3])
+        source.CreateFaceVertexIndicesAttr(Vt.IntArray.FromNumpy(corners))
+        source.SetNormalsInterpolation("faceVarying")
+        uv_attr = UsdGeom.PrimvarsAPI(source).CreatePrimvar("st", Sdf.ValueTypeNames.TexCoord2fArray, "faceVarying")
+        for edit in ("smooth", "normal_seam", "uv_seam", "signed_zero", "nan_normal", "nan_uv"):
+            normals = np.tile(np.float32([0, 0.6, 0.8]), (len(corners), 1))
+            uvs = np.zeros((len(corners), 2), dtype=np.float32)
+            if edit == "normal_seam":
+                normals[-1] = [1, 0, 0]
+            elif edit == "uv_seam":
+                uvs[-1, 0] = 1
+            elif edit == "signed_zero":
+                normals[1, 0] = uvs[1, 0] = -0.0
+            elif edit == "nan_normal":
+                normals[:, 0] = np.nan
+            elif edit == "nan_uv":
+                uvs[-1, 0] = np.nan
+            source.CreateNormalsAttr(Vt.Vec3fArray.FromNumpy(normals))
+            uv_attr.Set(Vt.Vec2fArray.FromNumpy(uvs))
+            for load_uvs in (False, True):
+                options = {
+                    "load_normals": True,
+                    "load_uvs": load_uvs,
+                    "return_uv_indices": True,
+                    "return_source_point_indices": True,
+                    "compute_inertia": False,
+                    "face_varying_normal_conversion": "vertex_splitting",
+                }
+                with mock.patch.object(_mesh_loading, "_split_identical_corner_attributes", return_value=None):
+                    baseline, base_uv, base_ids = newton.usd.get_mesh(source.GetPrim(), **options)
+                mesh, uv, ids = newton.usd.get_mesh(source.GetPrim(), **options)
+                with self.subTest(edit=edit, load_uvs=load_uvs):
+                    np.testing.assert_array_equal(ids[mesh.indices], corners)
+                    expected = [baseline.vertices, baseline.indices, baseline.normals, baseline.uvs, base_uv, base_ids]
+                    for a, b in zip(
+                        (mesh.vertices, mesh.indices, mesh.normals, mesh.uvs, uv, ids), expected, strict=True
+                    ):
+                        if a is None:
+                            self.assertIsNone(b)
+                        else:
+                            self.assertEqual(a.dtype, b.dtype)
+                            self.assertEqual(a.shape, b.shape)
+                            self.assertEqual(a.tobytes(), b.tobytes())
+                            self.assertFalse(np.shares_memory(a, b))
 
     def test_get_mesh_drops_points_no_face_references(self):
         """Drop points no face references with their per-point data, but keep a face-less point cloud."""
