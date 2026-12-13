@@ -947,7 +947,6 @@ class IKOptimizerLBFGS:
             ],
             device=self.device,
         )
-        joint_qd_out.zero_()
 
     def _step(self, joint_q: wp.array2d[wp.float32], iteration: int = 0) -> None:
         """Execute one L-BFGS iteration."""
@@ -1374,23 +1373,14 @@ class IKOptimizerLBFGS:
             body_com: wp.array[wp.vec3],  # (n_bodies)
             # per-row
             joint_q_curr: wp.array2d[wp.float32],  # (n_batch, n_coords)
-            joint_qd_curr: wp.array2d[wp.float32],  # (n_batch, n_dofs)  (typically all-zero)
-            dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs)  ← update direction (q̇)
+            joint_qd_curr: wp.array2d[wp.float32],  # (n_batch, n_dofs), IK velocity update
+            dq_dof: wp.array2d[wp.float32],  # (n_batch, n_dofs), acceleration scratch
             dt: float,  # step scale (usually 1.0)
             # outputs
             joint_q_out: wp.array2d[wp.float32],  # (n_batch, n_coords)
             joint_qd_out: wp.array2d[wp.float32],  # (n_batch, n_dofs)
         ):
-            """
-            Integrate the candidate update ``dq_dof`` (interpreted as a
-            joint-space velocity times ``dt``) into a new configuration.
-
-            q_out  = integrate(q_curr, dq_dof)
-
-            One thread handles one joint of one batch row. All joint types
-            supported by ``jcalc_integrate`` (revolute, prismatic, ball,
-            free, D6, ...) work out of the box.
-            """
+            """Integrate one joint of the IK velocity update and restore zero velocity."""
             row, joint_idx = wp.tid()
 
             # Static joint metadata
@@ -1404,15 +1394,13 @@ class IKOptimizerLBFGS:
 
             # Views into the current batch row
             q_row = joint_q_curr[row]
-            qd_row = joint_qd_curr[row]  # typically zero
-            delta_row = dq_dof[row]  # update vector
+            qd_row = joint_qd_curr[row]
+            qdd_row = dq_dof[row]
 
             q_out_row = joint_q_out[row]
             qd_out_row = joint_qd_out[row]
 
-            # Treat `delta_row` as acceleration with dt=1:
-            #   qd_new = 0 + delta           (qd ← delta)
-            #   q_new  = q + qd_new * dt     (q ← q + delta)
+            # The caller passes the update as velocity and zero acceleration.
             jcalc_integrate(
                 parent,
                 joint_X_c[joint_idx],
@@ -1420,7 +1408,7 @@ class IKOptimizerLBFGS:
                 t,
                 q_row,
                 qd_row,
-                delta_row,  # passed as joint_qdd
+                qdd_row,
                 coord_start,
                 dof_start,
                 lin_axes,
@@ -1429,6 +1417,11 @@ class IKOptimizerLBFGS:
                 q_out_row,
                 qd_out_row,
             )
+
+            # Each thread owns its joint's velocity slice. Restore the zero
+            # scratch here to avoid a separate clear after every integration.
+            for dof in range(dof_start, joint_qd_start[joint_idx + 1]):
+                qd_out_row[dof] = 0.0
 
         @wp.kernel(module="unique")
         def _compute_motion_subspace_2d(
