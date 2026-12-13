@@ -1230,11 +1230,35 @@ def eval_joint_motion_subspace(
     )
 
 
+def _eval_motion_subspace(model: Model, state: State, joint_S_s: wp.array, mask: wp.array | None) -> None:
+    wp.launch(
+        kernel=eval_articulation_motion_subspace,
+        dim=model.joint_count,
+        inputs=[
+            model.joint_articulation,
+            mask,
+            model.joint_type,
+            model.joint_parent,
+            model.joint_child,
+            model.joint_q_start,
+            model.joint_qd_start,
+            model.joint_X_p,
+            model.joint_axis,
+            state.joint_q,
+            model.joint_dof_dim,
+            state.body_q,
+            model.body_com,
+        ],
+        outputs=[joint_S_s],
+        device=model.device,
+    )
+
+
 @wp.kernel
 def eval_articulation_jacobian(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
-    articulation_count: int,
+    joint_stride: int,
     articulation_mask: wp.array[bool],
     joint_type: wp.array[int],
     joint_parent: wp.array[int],
@@ -1257,10 +1281,7 @@ def eval_articulation_jacobian(
     The Jacobian J maps joint velocities to spatial velocities of each link.
     Output shape: (articulation_count, max_links*6, max_dofs)
     """
-    art_idx = wp.tid()
-
-    if art_idx >= articulation_count:
-        return
+    art_idx, first_joint = wp.tid()
 
     if articulation_mask:
         if not articulation_mask[art_idx]:
@@ -1272,26 +1293,27 @@ def eval_articulation_jacobian(
 
     articulation_dof_start = joint_qd_start[joint_start]
 
-    # First pass: compute body transforms and motion subspaces
-    for i in range(joint_count):
-        eval_joint_motion_subspace(
-            joint_start + i,
-            joint_type,
-            joint_parent,
-            joint_child,
-            joint_q_start,
-            joint_qd_start,
-            joint_X_p,
-            joint_axis,
-            joint_q,
-            joint_dof_dim,
-            body_q,
-            body_com,
-            joint_S_s,
-        )
+    # Parallel rows use the motion subspaces computed by the preceding launch.
+    if joint_stride == 1:
+        for i in range(joint_count):
+            eval_joint_motion_subspace(
+                joint_start + i,
+                joint_type,
+                joint_parent,
+                joint_child,
+                joint_q_start,
+                joint_qd_start,
+                joint_X_p,
+                joint_axis,
+                joint_q,
+                joint_dof_dim,
+                body_q,
+                body_com,
+                joint_S_s,
+            )
 
-    # Second pass: build Jacobian by walking kinematic chain
-    for i in range(joint_count):
+    # Build Jacobian rows by walking the kinematic chain.
+    for i in range(first_joint, joint_count, joint_stride):
         row_start = i * 6
 
         j = joint_start + i
@@ -1367,13 +1389,21 @@ def eval_jacobian(
             device=model.device,
         )
 
+    # Graph replay amortizes the extra launch needed to share motion subspaces across rows.
+    joint_stride = 1
+    if model.device.is_cuda and model.device.is_capturing and model.max_joints_per_articulation > 1:
+        arrays = (state.joint_q, state.body_q, model.joint_X_p, model.joint_axis, model.body_com, joint_S_s, J)
+        if not model.requires_grad and not any(a is not None and a.requires_grad for a in arrays):
+            _eval_motion_subspace(model, state, joint_S_s, mask)
+            joint_stride = model.max_joints_per_articulation
+
     wp.launch(
         kernel=eval_articulation_jacobian,
-        dim=model.articulation_count,
+        dim=(model.articulation_count, joint_stride),
         inputs=[
             model.articulation_start,
             model.articulation_end,
-            model.articulation_count,
+            joint_stride,
             mask,
             model.joint_type,
             model.joint_parent,
@@ -1434,7 +1464,7 @@ def compute_body_spatial_inertia(
 def eval_articulation_mass_matrix(
     articulation_start: wp.array[int],
     articulation_end: wp.array[int],
-    articulation_count: int,
+    dof_stride: int,
     articulation_mask: wp.array[bool],
     joint_child: wp.array[int],
     joint_qd_start: wp.array[int],
@@ -1450,10 +1480,7 @@ def eval_articulation_mass_matrix(
     If ``joint_armature`` is provided, it is added to the diagonal.
     Output shape: (articulation_count, max_dofs, max_dofs)
     """
-    art_idx = wp.tid()
-
-    if art_idx >= articulation_count:
-        return
+    art_idx, first_row, first_col = wp.tid()
 
     if articulation_mask:
         if not articulation_mask[art_idx]:
@@ -1467,6 +1494,9 @@ def eval_articulation_mass_matrix(
     articulation_dof_end = joint_qd_start[joint_end]
     articulation_dof_count = articulation_dof_end - articulation_dof_start
 
+    if first_row >= articulation_dof_count or first_col >= articulation_dof_count:
+        return
+
     # H = J^T * M * J
     # M is block diagonal with 6x6 spatial inertia blocks
     # We compute this as: for each link i, H += J_i^T * I_i * J_i
@@ -1479,7 +1509,7 @@ def eval_articulation_mass_matrix(
         row_start = link_idx * 6
 
         # Compute contribution from this link: H += J_i^T * I_i * J_i
-        for dof_i in range(articulation_dof_count):
+        for dof_i in range(first_row, articulation_dof_count, dof_stride):
             J_col = wp.spatial_vector(
                 J[art_idx, row_start + 0, dof_i],
                 J[art_idx, row_start + 1, dof_i],
@@ -1491,15 +1521,15 @@ def eval_articulation_mass_matrix(
             # Row dof_i of J_i^T * I_i, shared by every dof_j
             JI_row = wp.transpose(I_s) * J_col
 
-            for dof_j in range(articulation_dof_count):
+            for dof_j in range(first_col, articulation_dof_count, dof_stride):
                 sum_val = float(0.0)
                 for l in range(6):
                     sum_val += JI_row[l] * J[art_idx, row_start + l, dof_j]
 
                 H[art_idx, dof_i, dof_j] = H[art_idx, dof_i, dof_j] + sum_val
 
-    if joint_armature:
-        for dof in range(articulation_dof_count):
+    if joint_armature and first_row == first_col:
+        for dof in range(first_row, articulation_dof_count, dof_stride):
             H[art_idx, dof, dof] = H[art_idx, dof, dof] + joint_armature[articulation_dof_start + dof]
 
 
@@ -2033,27 +2063,7 @@ def _eval_mass_matrix(
     if J is None and model._fk_articulation_level_start is not None and not requires_grad:
         if joint_S_s is None:
             joint_S_s = wp.zeros(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
-        wp.launch(
-            kernel=eval_articulation_motion_subspace,
-            dim=model.joint_count,
-            inputs=[
-                model.joint_articulation,
-                mask,
-                model.joint_type,
-                model.joint_parent,
-                model.joint_child,
-                model.joint_q_start,
-                model.joint_qd_start,
-                model.joint_X_p,
-                model.joint_axis,
-                state.joint_q,
-                model.joint_dof_dim,
-                state.body_q,
-                model.body_com,
-            ],
-            outputs=[joint_S_s],
-            device=model.device,
-        )
+        _eval_motion_subspace(model, state, joint_S_s, mask)
         wp.launch(
             kernel=eval_articulation_body_inertia_about_root,
             dim=(model.joint_count, 6),
@@ -2119,22 +2129,18 @@ def _eval_mass_matrix(
 
     # Compute Jacobian if not provided
     if J is None:
-        max_links = model.max_joints_per_articulation
-        max_dofs = model.max_dofs_per_articulation
-        J = wp.zeros(
-            (model.articulation_count, max_links * 6, max_dofs),
-            dtype=float,
-            device=model.device,
-        )
-        eval_jacobian(model, state, J, joint_S_s=joint_S_s, mask=mask)
+        J = eval_jacobian(model, state, joint_S_s=joint_S_s, mask=mask)
 
+    # Entries are independent in the forward pass. Keep shared adjoint accumulation serial.
+    parallel = model.device.is_cuda and not (requires_grad or J.requires_grad or body_I_s.requires_grad)
+    dof_stride = model.max_dofs_per_articulation if parallel else 1
     wp.launch(
         kernel=eval_articulation_mass_matrix,
-        dim=model.articulation_count,
+        dim=(model.articulation_count, dof_stride, dof_stride),
         inputs=[
             model.articulation_start,
             model.articulation_end,
-            model.articulation_count,
+            dof_stride,
             mask,
             model.joint_child,
             model.joint_qd_start,

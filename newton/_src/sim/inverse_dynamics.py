@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING
 
 import warp as wp
 
-from ..core.types import Devicelike
 from .articulation import eval_articulation_subtree_sum, eval_jacobian, eval_mass_matrix
 from .enums import JointType
 
@@ -62,98 +61,91 @@ def _free_joint_qdd_internal_at_rest_kernel(
     joint_qdd_internal[qd_start + 2] = a_internal[2]
 
 
+def _rnea_joint_motion(model: Model, state: State) -> tuple[wp.array[wp.float32], wp.array[wp.float32] | None]:
+    """Convert public velocities and zero accelerations to RNEA's joint frames."""
+    # FREE and DISTANCE each add a quaternion coordinate. With equal counts
+    # there is no frame shift, and both RNEA kernels accept None for zero qdd.
+    if model.joint_coord_count == model.joint_dof_count:
+        return state.joint_qd, None
+
+    from ..solvers.featherstone.kernels import convert_free_distance_joint_qd_public_to_internal  # noqa: PLC0415
+
+    device = model.device
+    joint_qd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
+    joint_qdd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
+    wp.launch(
+        convert_free_distance_joint_qd_public_to_internal,
+        dim=model.joint_count,
+        inputs=[
+            model.joint_type,
+            model.joint_parent,
+            model.joint_child,
+            model.joint_qd_start,
+            model.joint_X_p,
+            state.body_q,
+            model.body_com,
+            state.joint_qd,
+        ],
+        outputs=[joint_qd],
+        device=device,
+    )
+    wp.launch(
+        _free_joint_qdd_internal_at_rest_kernel,
+        dim=model.joint_count,
+        inputs=[model.joint_type, model.joint_qd_start, state.joint_qd],
+        outputs=[joint_qdd],
+        device=device,
+    )
+    return joint_qd, joint_qdd
+
+
 class _InverseDynamicsScratchBuffer:
-    """Internal scratch buffers for :func:`eval_inverse_dynamics_passive`.
-
-    Holds the RNEA per-body and per-DOF arrays, the mass-matrix Jacobian
-    scratch, and the constant-zero inputs that the compensation passes
-    feed into :func:`eval_rigid_tau` and :func:`eval_rigid_id`. All buffers
-    are sized for the topology supplied at construction time; rebuilding
-    the model with a different body, joint, articulation, or DOF count
-    requires a new instance.
-
-    Instances are allocated for one evaluation and released when it returns.
-    All attributes are internal implementation details.
-    """
+    """Scratch for the RNEA compensation passes in one inverse dynamics evaluation."""
 
     def __init__(
         self,
-        body_count: int,
-        articulation_count: int,
-        joint_dof_count: int,
-        joint_target_q_count: int,
-        max_dofs_per_articulation: int,
-        max_joints_per_articulation: int,
-        world_count: int,
-        device: Devicelike | None = None,
+        model: Model,
+        joint_S_s: wp.array[wp.spatial_vector],
+        body_I_s: wp.array[wp.spatial_matrix],
     ):
-        """Allocate scratch buffers for inverse dynamics.
+        bc = model.body_count
+        jdc = model.joint_dof_count
+        device = model.device
 
-        Args:
-            body_count: Total number of rigid bodies across all articulations
-                (matches :attr:`Model.body_count`).
-            articulation_count: Number of articulations (matches
-                :attr:`Model.articulation_count`).
-            joint_dof_count: Total number of joint DOFs across all
-                articulations (matches :attr:`Model.joint_dof_count`).
-            joint_target_q_count: Length of :attr:`Model.joint_target_q`
-                (matches :attr:`Model.joint_coord_count`), used to size the
-                constant-zero position-target input.
-            max_dofs_per_articulation: Per-articulation DOF count (inclusive
-                of floating-base root DOFs, if any). Matches
-                :attr:`Model.max_dofs_per_articulation`.
-            max_joints_per_articulation: Maximum number of joints in any
-                articulation, used to size the per-articulation Jacobian
-                scratch. Matches :attr:`Model.max_joints_per_articulation`.
-            world_count: Number of local simulation worlds, used to size the
-                local-and-global constant-zero gravity vector consumed by the
-                Coriolis compensation pass. Matches :attr:`Model.world_count`.
-            device: Warp device on which the buffers are allocated.
-        """
-        bc = body_count
-        ac = articulation_count
-        jdc = joint_dof_count
-        max_dofs = max_dofs_per_articulation
-        max_links = max_joints_per_articulation
+        # Reuse the motion subspaces and inertia storage from the mass matrix pass.
+        self.joint_S_s = joint_S_s
+        self.body_I_s = body_I_s
 
         # RNEA scratch (rewritten by every compensation pass).
         self.body_I_m = wp.empty(bc, dtype=wp.spatial_matrix, device=device)
         self.body_q_com = wp.empty(bc, dtype=wp.transform, device=device)
-        self.joint_qd_internal = wp.empty(jdc, dtype=wp.float32, device=device)
-        self.joint_qdd_internal = wp.empty(jdc, dtype=wp.float32, device=device)
         self.body_qd_fk = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_solve_origin = wp.zeros(bc, dtype=wp.vec3, device=device)
-        self.joint_S_s = wp.empty(jdc, dtype=wp.spatial_vector, device=device)
-        self.body_I_s = wp.empty(bc, dtype=wp.spatial_matrix, device=device)
         self.body_v_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_f_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_a_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
         self.body_ft_s = wp.empty(bc, dtype=wp.spatial_vector, device=device)
-
-        # Reused as the eval_mass_matrix Jacobian scratch.
-        self.J = wp.empty((ac, max_links * 6, max_dofs), dtype=wp.float32, device=device)
 
         # Constant-zero inputs (allocated once, never written). The position
         # target buffer is sized separately: it is indexed via
         # joint_target_q_start in coordinate space, so a DOF-sized buffer
         # would read out of bounds for free, ball, distance, or rod joints.
         self.zeros_dof = wp.zeros(jdc, dtype=wp.float32, device=device)
-        self.zeros_target_q = wp.zeros(joint_target_q_count, dtype=wp.float32, device=device)
+        self.zeros_target_q = wp.zeros(model.joint_target_q.shape[0], dtype=wp.float32, device=device)
         self.zeros_body = wp.zeros(bc, dtype=wp.spatial_vector, device=device)
-        self.zero_gravity = wp.zeros(world_count + 1, dtype=wp.vec3, device=device)
+        self.zero_gravity = wp.zeros(model.world_count + 1, dtype=wp.vec3, device=device)
 
 
 def _rnea_compensation_pass(
     model: Model,
     state: State,
     scratch: _InverseDynamicsScratchBuffer,
-    joint_qd: wp.array[wp.float32],
-    gravity: wp.array[wp.vec3],
+    gravity_only: bool,
     tau_out: wp.array[wp.float32],
     mask: wp.array[bool] | None = None,
 ) -> None:
     """Run one RNEA pass (forward + backward) and write a single bias
-    force (``g(q)``, ``C(q, q_dot)*q_dot``, or their sum) into
+    force (``g(q)`` or ``C(q, q_dot)*q_dot``) into
     ``tau_out``, reusing the buffers on ``scratch``.
 
     Requires ``state.body_q`` to be consistent with ``state.joint_q``;
@@ -162,9 +154,8 @@ def _rnea_compensation_pass(
 
     With public ``qdd = 0`` and the result sign-flipped to match the
     standard convention, the output is
-    ``g(q) = ∂U/∂q`` when ``joint_qd`` is zero (gravity only),
-    ``C(q, q_dot)*q_dot`` when ``gravity`` is zero (Coriolis only), or
-    their sum when both are non-zero.
+    ``g(q) = ∂U/∂q`` with zero velocity for the gravity pass and
+    ``C(q, q_dot)*q_dot`` with zero gravity for the Coriolis pass.
 
     When ``mask`` is provided, only articulations whose corresponding
     entry is ``True`` contribute to ``tau_out``; entries for unselected
@@ -176,7 +167,6 @@ def _rnea_compensation_pass(
     from ..solvers.featherstone.kernels import (  # noqa: PLC0415
         compute_spatial_inertia,
         convert_free_distance_joint_f_internal_to_public,
-        convert_free_distance_joint_qd_public_to_internal,
         eval_rigid_id,
         eval_rigid_tau,
     )
@@ -216,33 +206,10 @@ def _rnea_compensation_pass(
         device=device,
     )
 
-    # Convert input joint_qd from Newton's documented free-joint convention
-    # (linear = child-COM velocity in parent frame) to RNEA's internal
-    # body-origin convention (linear = body-origin velocity in parent frame).
-    # Non-free / non-distance joints are copied through unchanged.
-    wp.launch(
-        convert_free_distance_joint_qd_public_to_internal,
-        dim=model.joint_count,
-        inputs=[
-            model.joint_type,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_qd_start,
-            model.joint_X_p,
-            state.body_q,
-            model.body_com,
-            joint_qd,
-        ],
-        outputs=[scratch.joint_qd_internal],
-        device=device,
-    )
-    wp.launch(
-        _free_joint_qdd_internal_at_rest_kernel,
-        dim=model.joint_count,
-        inputs=[model.joint_type, model.joint_qd_start, joint_qd],
-        outputs=[scratch.joint_qdd_internal],
-        device=device,
-    )
+    if gravity_only:
+        joint_qd, joint_qdd = scratch.zeros_dof, None
+    else:
+        joint_qd, joint_qdd = _rnea_joint_motion(model, state)
 
     # RNEA forward pass: body bias wrenches in the spatial frame.
     wp.launch(
@@ -258,8 +225,8 @@ def _rnea_compensation_pass(
             model.joint_q_start,
             model.joint_qd_start,
             state.joint_q,
-            scratch.joint_qd_internal,
-            scratch.joint_qdd_internal,
+            joint_qd,
+            joint_qdd,
             model.joint_axis,
             model.joint_dof_dim,
             scratch.body_I_m,
@@ -267,7 +234,7 @@ def _rnea_compensation_pass(
             scratch.body_q_com,
             model.joint_X_p,
             model.body_world,
-            gravity,
+            model.gravity if gravity_only else scratch.zero_gravity,
         ],
         outputs=[
             scratch.body_qd_fk,
@@ -301,7 +268,7 @@ def _rnea_compensation_pass(
             scratch.zeros_target_q,  # joint_target_q
             scratch.zeros_dof,  # joint_target_qd
             state.joint_q,
-            scratch.joint_qd_internal,
+            joint_qd,
             scratch.zeros_dof,  # joint_f
             scratch.zeros_dof,  # joint_target_ke
             scratch.zeros_dof,  # joint_target_kd
@@ -366,9 +333,8 @@ def _compute_gravity_force(
         model,
         state,
         scratch,
-        scratch.zeros_dof,
-        model.gravity,
-        gravity_force,
+        gravity_only=True,
+        tau_out=gravity_force,
         mask=mask,
     )
 
@@ -392,9 +358,8 @@ def _compute_coriolis_force(
         model,
         state,
         scratch,
-        state.joint_qd,
-        scratch.zero_gravity,
-        coriolis_force,
+        gravity_only=False,
+        tau_out=coriolis_force,
         mask=mask,
     )
 
@@ -414,7 +379,6 @@ def _compute_bias_forces_per_joint(
     # Lazy import, see _rnea_compensation_pass.
     from ..solvers.featherstone.kernels import (  # noqa: PLC0415
         convert_free_distance_joint_f_internal_to_public,
-        convert_free_distance_joint_qd_public_to_internal,
         eval_rigid_id_bias_tau,
         eval_rigid_id_body_force,
         eval_rigid_id_joint_motion,
@@ -425,8 +389,6 @@ def _compute_bias_forces_per_joint(
     body_q_com = wp.empty(bc, dtype=wp.transform, device=device)
     body_solve_origin = wp.empty(bc, dtype=wp.vec3, device=device)
     body_f_s = wp.empty((bc, 2), dtype=wp.spatial_vector, device=device)
-    joint_qd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
-    joint_qdd = wp.empty(model.joint_dof_count, dtype=wp.float32, device=device)
     joint_S_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=device)
     joint_v_s = wp.empty(model.joint_count, dtype=wp.spatial_vector, device=device)
     joint_a_s = wp.empty(model.joint_count, dtype=wp.spatial_vector, device=device)
@@ -441,29 +403,7 @@ def _compute_bias_forces_per_joint(
         outputs=[body_q_com],
         device=device,
     )
-    wp.launch(
-        convert_free_distance_joint_qd_public_to_internal,
-        dim=model.joint_count,
-        inputs=[
-            model.joint_type,
-            model.joint_parent,
-            model.joint_child,
-            model.joint_qd_start,
-            model.joint_X_p,
-            state.body_q,
-            model.body_com,
-            state.joint_qd,
-        ],
-        outputs=[joint_qd],
-        device=device,
-    )
-    wp.launch(
-        _free_joint_qdd_internal_at_rest_kernel,
-        dim=model.joint_count,
-        inputs=[model.joint_type, model.joint_qd_start, state.joint_qd],
-        outputs=[joint_qdd],
-        device=device,
-    )
+    joint_qd, joint_qdd = _rnea_joint_motion(model, state)
     wp.launch(
         eval_rigid_id_joint_motion,
         dim=model.joint_count,
@@ -648,39 +588,21 @@ def eval_inverse_dynamics_passive(
 
     per_joint = model.device.is_cuda and model._fk_articulation_level_start is not None  # pyright: ignore[reportPrivateUsage]
     if mass_matrix is not None or not per_joint:
-        scratch = _InverseDynamicsScratchBuffer(
-            body_count=model.body_count,
-            articulation_count=model.articulation_count,
-            joint_dof_count=model.joint_dof_count,
-            joint_target_q_count=model.joint_target_q.shape[0],
-            max_dofs_per_articulation=model.max_dofs_per_articulation,
-            max_joints_per_articulation=model.max_joints_per_articulation,
-            world_count=model.world_count,
-            device=model.device,
-        )
+        joint_S_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=model.device)
+        body_I_s = wp.empty(model.body_count, dtype=wp.spatial_matrix, device=model.device)
 
     if mass_matrix is not None:
-        # eval_jacobian zeros scratch.J internally; jcalc_motion_subspace
-        # fully overwrites every DOF of scratch.joint_S_s;
-        # compute_body_spatial_inertia fully overwrites every body's
-        # scratch.body_I_s; eval_mass_matrix zeros mass_matrix internally.
-        # No pre-zeroing required here.
-        eval_jacobian(model, state, J=scratch.J, joint_S_s=scratch.joint_S_s, mask=mask)
-        eval_mass_matrix(
-            model,
-            state,
-            H=mass_matrix,
-            J=scratch.J,
-            body_I_s=scratch.body_I_s,
-            joint_S_s=scratch.joint_S_s,
-            mask=mask,
-        )
+        J = eval_jacobian(model, state, joint_S_s=joint_S_s, mask=mask)
+        eval_mass_matrix(model, state, H=mass_matrix, J=J, body_I_s=body_I_s, mask=mask)
 
-    if per_joint:
-        if gravity_force is not None or coriolis_force is not None:
-            _compute_bias_forces_per_joint(model, state, gravity_force, coriolis_force, mask=mask)
+    if gravity_force is None and coriolis_force is None:
         return
 
+    if per_joint:
+        _compute_bias_forces_per_joint(model, state, gravity_force, coriolis_force, mask=mask)
+        return
+
+    scratch = _InverseDynamicsScratchBuffer(model, joint_S_s, body_I_s)
     if gravity_force is not None:
         _compute_gravity_force(model, state, gravity_force, scratch, mask=mask)
 

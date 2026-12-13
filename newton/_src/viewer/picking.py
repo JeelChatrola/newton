@@ -281,7 +281,7 @@ class Picking:
         self._jacobian.zero_()
         wp.launch(
             kernel=eval_articulation_jacobian,
-            dim=1,
+            dim=(1, 1),
             inputs=[
                 model.articulation_start[art : art + 1],
                 model.articulation_end[art : art + 1],
